@@ -1,0 +1,7 @@
+harbor==0.26.0
+# Shared SDK for pipeline_runner and Harbor's native `--env e2b` environment.
+# e2b >= 2.52 is required by harbor 0.26.0; 2.64 also passes the runner's
+# sandbox, file, timeout and template-build probes against the internal E2B.
+e2b==2.64.0
+# Harbor's E2B environment parses task Dockerfiles when building a template.
+dockerfile-parse>=2.0.1

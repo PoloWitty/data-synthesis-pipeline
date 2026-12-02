@@ -1,0 +1,43 @@
+auth_enabled: false
+server:
+  http_listen_address: 127.0.0.1
+  http_listen_port: 3100
+  grpc_listen_address: 127.0.0.1
+  grpc_listen_port: 3310
+common:
+  instance_addr: 127.0.0.1
+  path_prefix: "${X5_LOKI_DATA_DIR}"
+  storage:
+    filesystem:
+      chunks_directory: "${X5_LOKI_DATA_DIR}/chunks"
+      rules_directory: "${X5_LOKI_DATA_DIR}/rules"
+  ring:
+    kvstore:
+      store: inmemory
+  replication_factor: 1
+ingester:
+  wal:
+    dir: "${X5_LOKI_DATA_DIR}/wal"
+schema_config:
+  configs:
+    - from: "2024-04-01"
+      store: tsdb
+      object_store: filesystem
+      schema: v13
+      index:
+        prefix: index_
+        period: 24h
+compactor:
+  working_directory: "${X5_LOKI_DATA_DIR}/compactor"
+  retention_enabled: true
+  delete_request_store: filesystem
+limits_config:
+  retention_period: 168h
+  max_query_lookback: 168h
+  deletion_mode: disabled
+  discover_service_name: []
+  discover_log_levels: false
+  shard_streams:
+    enabled: false
+analytics:
+  reporting_enabled: false

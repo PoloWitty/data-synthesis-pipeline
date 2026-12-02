@@ -1,0 +1,10 @@
+apiVersion: 1
+
+providers:
+  - name: X5
+    type: file
+    folder: X5
+    disableDeletion: true
+    allowUiUpdates: false
+    options:
+      path: $X5_DASHBOARD_DIR

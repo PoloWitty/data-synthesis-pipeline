@@ -1,0 +1,13 @@
+diff --git a/harbor/agents/installed/claude_code.py b/harbor/agents/installed/claude_code.py
+--- a/harbor/agents/installed/claude_code.py
++++ b/harbor/agents/installed/claude_code.py
+@@ -1810,6 +1810,7 @@
+-        estimated_cost_usd = self._estimate_step_costs(steps)
+         total_cost_usd = self._parse_total_cost_from_stream_json(logs_dir)
+         if total_cost_usd is None:
+-            total_cost_usd = estimated_cost_usd
++            # Avoid importing LiteLLM in every worker just to estimate prices
++            # when Claude Code already reported the total.
++            total_cost_usd = self._estimate_step_costs(steps)
+             if total_cost_usd is not None:
+                 final_extra["cost_source"] = "litellm_estimate"

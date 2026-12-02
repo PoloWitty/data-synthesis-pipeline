@@ -1,0 +1,35 @@
+local.file_match "x5" {
+	path_targets = [
+		{"__path__" = sys.env("X5_OBS_ROOT") + "/loki/*.jsonl", "job" = "x5-pipeline"},
+		{"__path__" = sys.env("X5_BATCH_WORKSPACE") + "/intermediates/*/observability/loki/*.jsonl", "job" = "x5-pipeline"},
+	]
+	sync_period  = "5s"
+}
+
+loki.source.file "x5" {
+	targets       = local.file_match.x5.targets
+	tail_from_end = false
+	forward_to    = [loki.process.x5.receiver]
+}
+
+loki.process "x5" {
+	// Reject malformed lines but keep the runner's JSON intact. Query fields with
+	// LogQL | json; do not promote any fields (or the source filename) to labels.
+	stage.json {
+		expressions    = {event = ""}
+		drop_malformed = true
+	}
+
+	stage.label_keep {
+		values = ["job"]
+	}
+	// Deliberately use the collector timestamp for ordering and retention.
+	// The original event timestamp stays in `at`, including for backlog replay.
+	forward_to = [loki.write.local.receiver]
+}
+
+loki.write "local" {
+	endpoint {
+		url = "http://127.0.0.1:3100/loki/api/v1/push"
+	}
+}

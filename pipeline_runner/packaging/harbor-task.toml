@@ -1,0 +1,49 @@
+# Harbor 0.26.0 single-stage task template (schema 1.4).
+#
+# Copy this file to outbox/task/task.toml and adapt the marked fields: package
+# name, answer artifact path, timeouts, and environment resources.
+# Keep a single stage: do not add [solution] or [[steps]]. Keep
+# [verifier].environment_mode = "separate" and an explicit non-root
+# [agent].user matching the account created in environment/Dockerfile.
+#
+# Harbor restores the declared absolute artifacts paths in the separate
+# verifier (e.g. /app/answer.json below). The alternative convention is for
+# the agent to write answers under /logs/artifacts/. The verifier writes the
+# score to /logs/verifier/reward.txt. If a judge truly needs a credential, bind it in
+# [verifier.env] only as a ${VARIABLE} placeholder; never write a literal value.
+
+schema_version = "1.4"
+
+# Replace with the absolute container path of this task's answer file.
+artifacts = ["/app/answer.json"]
+
+[task]
+# Harbor package name in org/name form; replace both parts for this task.
+name = "x5/example-task"
+# authors is optional.
+authors = [{ name = "X5 pipeline" }]
+
+[metadata]
+# Free-form task metadata; replace or extend with task-specific values.
+category = "data-analysis"
+difficulty = "medium"
+
+[environment]
+# Timeouts and resources are conservative defaults; adjust them to the task.
+build_timeout_sec = 1200.0
+cpus = 2
+memory_mb = 2048
+# Safe default. Use "public" or "allowlist" only if the task needs network.
+network_mode = "no-network"
+
+[agent]
+timeout_sec = 1800.0
+# Must match the non-root user created in environment/Dockerfile.
+user = "agent"
+
+[verifier]
+timeout_sec = 600.0
+environment_mode = "separate"
+
+[verifier.environment]
+network_mode = "no-network"

@@ -1,0 +1,2314 @@
+{
+  "uid": "x5-overview",
+  "title": "X5 批次总览",
+  "description": "X5 合成管线的批次宏观视图：按时间窗聚合运行吞吐、终态构成、能力差异、阶段漏斗与故障归因。把时间范围对准批次起止；排队中、尚未启动的组合不在 Loki 事件里。逐 case 详情请用 8092 运行总览。",
+  "tags": [
+    "x5",
+    "pipeline",
+    "loki",
+    "batch"
+  ],
+  "schemaVersion": 41,
+  "version": 1,
+  "editable": false,
+  "timezone": "browser",
+  "graphTooltip": 1,
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "refresh": "1m",
+  "links": [
+    {
+      "title": "逐 case · 8092",
+      "url": "http://127.0.0.1:8092/x5",
+      "type": "link",
+      "icon": "external link",
+      "targetBlank": true,
+      "keepTime": false,
+      "includeVars": false
+    },
+    {
+      "title": "Loki Explore",
+      "url": "/explore",
+      "type": "link",
+      "icon": "compass",
+      "targetBlank": false,
+      "keepTime": false,
+      "includeVars": false
+    }
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "capability",
+        "label": "能力",
+        "type": "custom",
+        "query": "x5-1,x5-2,x5-3,x5-4,x5-5,x5-6,x5-7,x5-8,x5-9",
+        "includeAll": true,
+        "allValue": ".+",
+        "multi": true,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
+      },
+      {
+        "name": "run_id",
+        "label": "检索 · Run ID 前缀",
+        "type": "textbox",
+        "query": "",
+        "current": {
+          "text": "",
+          "value": ""
+        }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "在飞",
+      "description": "最近 10 分钟仍有 agent_progress 心跳的不同 run 数。不含排队中、尚未启动的组合。",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "x5-loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "x5-loki"
+          },
+          "expr": "count(count by (run_id) (count_over_time({job=\"x5-pipeline\"} | json event, run_id, capability | __error__=\"\" | event=\"agent_progress\" | capability=~`${capability:regex}` [10m])))",
+          "queryType": "range",
+          "legendFormat": "在飞",
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "noValue": "0"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "orientation": "auto",
+        "textMode": "auto",
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto"
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "已启动",
+      "description": "时间窗内 run_started 的次数。一次重试会新建一个 run，因此可能大于批次组合数。时间范围要覆盖批次起点，否则完成率会失真。",
+      "gridPos": {
+        "x": 4,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "x5-loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "x5-loki"
+          },
+          "expr": "sum(count_over_time({job=\"x5-pipeline\"} | json event, capability | __error__=\"\" | event=\"run_started\" | capability=~`${capability:regex}`  [$__range]))",
+          "queryType": "instant",
+          "legendFormat": "已启动",
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
+          "noValue": "0"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "orientation": "auto",
+        "textMode": "auto",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto"
+      }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "已结束",
+      "description": "时间窗内 run_finished 的次数，含通过、业务未通过、基础设施故障和取消。",
+      "gridPos": {
+        "x": 8,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "x5-loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "x5-loki"
+          },
+          "expr": "sum(count_over_time({job=\"x5-pipeline\"} | json event, capability | __error__=\"\" | event=\"run_finished\" | capability=~`${capability:regex}`  [$__range]))",
+          "queryType": "instant",
+          "legendFormat": "已结束",
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
+          "noValue": "0"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "orientation": "auto",
+        "textMode": "auto",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto"
+      }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "完成率",
+      "description": "已结束 ÷ 已启动。时间范围覆盖批次起点时，它才代表批次完成度；窗口从中途开始会高估。重试会同时抬高分子和分母。",
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "x5-loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "x5-loki"
+          },
+          "expr": "sum(count_over_time({job=\"x5-pipeline\"} | json event, capability | __error__=\"\" | event=\"run_started\" | capability=~`${capability:regex}`  [$__range]))",
+          "queryType": "instant",
+          "legendFormat": "已启动",
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "loki",
+            "uid": "x5-loki"
+          },
+          "expr": "sum(count_over_time({job=\"x5-pipeline\"} | json event, capability | __error__=\"\" | event=\"run_finished\" | capability=~`${capability:regex}`  [$__range]))",
+          "queryType": "instant",
+          "legendFormat": "已结束",
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "noValue": "—",
+          "min": 0,
+          "max": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "/^完成率$/",
+          "values": false
+        },
+        "orientation": "auto",
+        "textMode": "auto",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto"
+      },
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "calculateField",
+          "options": {
+            "alias": "完成率",
+            "mode": "binary",
+            "binary": {
+              "left": "Value #B",
+              "operator": "/",
+              "right": "Value #A"
+            },
+            "replaceFields": false
+          }
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "通过",
+      "description": "run_finished 且 status=passed 的次数（发布成功）。0 表示窗口内还没有发布通过。",
+      "gridPos": {
+        "x": 16,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "x5-loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "x5-loki"
+          },
+          "expr": "sum(count_over_time({job=\"x5-pipeline\"} | json event, capability, status | __error__=\"\" | event=\"run_finished\" | capability=~`${capability:regex}` | status=\"passed\" [$__range]))",
+          "queryType": "instant",
+          "legendFormat": "通过",
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 1
+              }
+            ]
+          },
+          "noValue": "0"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "orientation": "auto",
+        "textMode": "auto",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto"
+      }
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "终态故障",
+      "description": "run_failure 且 reason=infrastructure_error 的终态故障数。不叠加同一次运行的 RPC/阶段失败，也不含业务拒绝与人工取消。",
+      "gridPos": {
+        "x": 20,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "x5-loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "x5-loki"
+          },
+          "expr": "sum(count_over_time({job=\"x5-pipeline\"} | json event, capability, reason | __error__=\"\" | event=\"run_failure\" | capability=~`${capability:regex}` | reason=\"infrastructure_error\" [$__range]))",
+          "queryType": "instant",
+          "legendFormat": "终态故障",
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          },
+          "noValue": "0"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "orientation": "auto",
+        "textMode": "auto",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto"
+      }
+    },
+    {
+      "id": 7,
+      "type": "row",
+      "title": "批次进程",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 4,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "完成节奏 · 每 5 分钟",
+      "description": "每 5 分钟新增的终态运行，按结果堆叠。相邻窗口不重叠，可相加读作该时段完成量。",
+      "gridPos": {
+        "x": 0,
+        "y": 5,
+        "w": 15,
+        "h": 8
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "x5-loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "x5-loki"
+          },
+          "expr": "sum by (outcome) (count_over_time({job=\"x5-pipeline\"} | json event, capability, status, reason | __error__=\"\" | event=\"run_finished\" | capability=~`${capability:regex}` | label_format outcome=`{{ if eq .reason \"cancelled\" }}取消{{ else if eq .status \"passed\" }}通过{{ else if eq .status \"failed\" }}业务未通过{{ else }}基础设施故障{{ end }}` [5m]))",
+          "queryType": "range",
+          "legendFormat": "{{outcome}}",
+          "editorMode": "code"
+        }
+      ],
+      "interval": "5m",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "decimals": 0,
+          "custom": {
+            "drawStyle": "bars",
+            "lineWidth": 1,
+            "fillOpacity": 80,
+            "gradientMode": "none",
+            "spanNulls": true,
+            "showPoints": "never",
+            "pointSize": 5,
+            "axisPlacement": "auto",
+            "axisLabel": "",
+            "axisColorMode": "text",
+            "axisBorderShow": false,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "barAlignment": 0,
+            "barWidthFactor": 0.7,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "通过"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "业务未通过"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "基础设施故障"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "取消"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "text"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "在飞运行趋势",
+      "description": "每个点表示最近 10 分钟有 agent_progress 心跳的 run 数。长期贴 0 但已启动未结束时，结合“最近阶段事件”检查是否卡住。",
+      "gridPos": {
+        "x": 15,
+        "y": 5,
+        "w": 9,
+        "h": 8
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "x5-loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "x5-loki"
+          },
+          "expr": "count(count by (run_id) (count_over_time({job=\"x5-pipeline\"} | json event, run_id, capability | __error__=\"\" | event=\"agent_progress\" | capability=~`${capability:regex}` [10m])))",
+          "queryType": "range",
+          "legendFormat": "在飞",
+          "editorMode": "code"
+        }
+      ],
+      "interval": "5m",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "decimals": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "spanNulls": true,
+            "showPoints": "never",
+            "pointSize": 5,
+            "axisPlacement": "auto",
+            "axisLabel": "",
+            "axisColorMode": "text",
+            "axisBorderShow": false,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "barAlignment": 0,
+            "barWidthFactor": 0.7,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "在飞"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 10,
+      "type": "barchart",
+      "title": "能力 × 终态构成",
+      "description": "各能力已结束运行的终态构成。柱高=该能力的终态总数，颜色=结果；用于发现失败是否集中在某个能力。",
+      "gridPos": {
+        "x": 0,
+        "y": 13,
+        "w": 24,
+        "h": 8
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "x5-loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "x5-loki"
+          },
+          "expr": "sum by (capability) (count_over_time({job=\"x5-pipeline\"} | json event, capability, status, reason | __error__=\"\" | event=\"run_finished\" | capability=~`${capability:regex}` | status=\"passed\" [$__range]))",
+          "queryType": "instant",
+          "legendFormat": "{{capability}}",
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "loki",
+            "uid": "x5-loki"
+          },
+          "expr": "sum by (capability) (count_over_time({job=\"x5-pipeline\"} | json event, capability, status, reason | __error__=\"\" | event=\"run_finished\" | capability=~`${capability:regex}` | status=\"failed\" [$__range]))",
+          "queryType": "instant",
+          "legendFormat": "{{capability}}",
+          "editorMode": "code"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "loki",
+            "uid": "x5-loki"
+          },
+          "expr": "sum by (capability) (count_over_time({job=\"x5-pipeline\"} | json event, capability, status, reason | __error__=\"\" | event=\"run_finished\" | capability=~`${capability:regex}` | status=\"error\" | reason!=\"cancelled\" [$__range]))",
+          "queryType": "instant",
+          "legendFormat": "{{capability}}",
+          "editorMode": "code"
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "loki",
+            "uid": "x5-loki"
+          },
+          "expr": "sum by (capability) (count_over_time({job=\"x5-pipeline\"} | json event, capability, status, reason | __error__=\"\" | event=\"run_finished\" | capability=~`${capability:regex}` | reason=\"cancelled\" [$__range]))",
+          "queryType": "instant",
+          "legendFormat": "{{capability}}",
+          "editorMode": "code"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "labelsToFields",
+          "options": {}
+        },
+        {
+          "id": "joinByField",
+          "options": {
+            "byField": "capability",
+            "mode": "outer"
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "Time 1": true,
+              "Time 2": true,
+              "Time 3": true
+            },
+            "renameByName": {
+              "Value #A": "通过",
+              "Value #B": "业务未通过",
+              "Value #C": "基础设施故障",
+              "Value #D": "取消"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "min": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "custom": {
+            "fillOpacity": 85,
+            "lineWidth": 1,
+            "gradientMode": "none"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "通过"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "业务未通过"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "基础设施故障"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "取消"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "text"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "orientation": "vertical",
+        "xTickLabelRotation": 0,
+        "showValue": "always",
+        "stacking": "normal",
+        "groupWidth": 0.7,
+        "barWidth": 0.7,
+        "barRadius": 0.05,
+        "fullHighlight": false,
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "text": {
+          "valueSize": 12
+        }
+      }
+    },
+    {
+      "id": 11,
+      "type": "row",
+      "title": "能力矩阵",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 21,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 12,
+      "type": "table",
+      "title": "能力矩阵 · 每个能力的批次状态",
+      "description": "每行一个能力。已启动含重试新建的 run；在飞=最近 10 分钟仍有 agent 心跳。空白表示该时间窗内没有此类事件，不等于 0。红色=基础设施故障，橙色=业务未通过，绿色=通过。",
+      "gridPos": {
+        "x": 0,
+        "y": 22,
+        "w": 24,
+        "h": 10
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "x5-loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "x5-loki"
+          },
+          "expr": "sum by (capability) (count_over_time({job=\"x5-pipeline\"} | json event, capability, status, reason | __error__=\"\" | event=\"run_started\" | capability=~`${capability:regex}`  [$__range]))",
+          "queryType": "instant",
+          "legendFormat": "{{capability}}",
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "loki",
+            "uid": "x5-loki"
+          },
+          "expr": "sum by (capability) (count by (run_id, capability) (count_over_time({job=\"x5-pipeline\"} | json event, run_id, capability | __error__=\"\" | event=\"agent_progress\" | capability=~`${capability:regex}` [10m])))",
+          "queryType": "instant",
+          "legendFormat": "{{capability}}",
+          "editorMode": "code"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "loki",
+            "uid": "x5-loki"
+          },
+          "expr": "sum by (capability) (count_over_time({job=\"x5-pipeline\"} | json event, capability, status, reason | __error__=\"\" | event=\"run_finished\" | capability=~`${capability:regex}`  [$__range]))",
+          "queryType": "instant",
+          "legendFormat": "{{capability}}",
+          "editorMode": "code"
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "loki",
+            "uid": "x5-loki"
+          },
+          "expr": "sum by (capability) (count_over_time({job=\"x5-pipeline\"} | json event, capability, status, reason | __error__=\"\" | event=\"run_finished\" | capability=~`${capability:regex}` | status=\"passed\" [$__range]))",
+          "queryType": "instant",
+          "legendFormat": "{{capability}}",
+          "editorMode": "code"
+        },
+        {
+          "refId": "E",
+          "datasource": {
+            "type": "loki",
+            "uid": "x5-loki"
+          },
+          "expr": "sum by (capability) (count_over_time({job=\"x5-pipeline\"} | json event, capability, status, reason | __error__=\"\" | event=\"run_finished\" | capability=~`${capability:regex}` | status=\"failed\" [$__range]))",
+          "queryType": "instant",
+          "legendFormat": "{{capability}}",
+          "editorMode": "code"
+        },
+        {
+          "refId": "F",
+          "datasource": {
+            "type": "loki",
+            "uid": "x5-loki"
+          },
+          "expr": "sum by (capability) (count_over_time({job=\"x5-pipeline\"} | json event, capability, status, reason | __error__=\"\" | event=\"run_finished\" | capability=~`${capability:regex}` | status=\"error\" | reason!=\"cancelled\" [$__range]))",
+          "queryType": "instant",
+          "legendFormat": "{{capability}}",
+          "editorMode": "code"
+        },
+        {
+          "refId": "G",
+          "datasource": {
+            "type": "loki",
+            "uid": "x5-loki"
+          },
+          "expr": "sum by (capability) (count_over_time({job=\"x5-pipeline\"} | json event, capability, status, reason | __error__=\"\" | event=\"run_finished\" | capability=~`${capability:regex}` | reason=\"cancelled\" [$__range]))",
+          "queryType": "instant",
+          "legendFormat": "{{capability}}",
+          "editorMode": "code"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "labelsToFields",
+          "options": {}
+        },
+        {
+          "id": "joinByField",
+          "options": {
+            "byField": "capability",
+            "mode": "outer"
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "Time 1": true,
+              "Time 2": true,
+              "Time 3": true,
+              "Time 4": true,
+              "Time 5": true,
+              "Time 6": true,
+              "Time 7": true
+            },
+            "indexByName": {
+              "已启动": 1,
+              "在飞": 2,
+              "已结束": 3,
+              "通过": 4,
+              "业务未通过": 5,
+              "基础设施故障": 6,
+              "取消": 7,
+              "capability": 0
+            },
+            "renameByName": {
+              "Value #A": "已启动",
+              "Value #B": "在飞",
+              "Value #C": "已结束",
+              "Value #D": "通过",
+              "Value #E": "业务未通过",
+              "Value #F": "基础设施故障",
+              "Value #G": "取消"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "custom": {
+            "align": "center",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "inspect": false,
+            "filterable": true
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "capability"
+            },
+            "properties": [
+              {
+                "id": "custom.align",
+                "value": "left"
+              },
+              {
+                "id": "displayName",
+                "value": "能力"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "通过"
+            },
+            "properties": [
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "text",
+                      "value": null
+                    },
+                    {
+                      "color": "green",
+                      "value": 1
+                    }
+                  ]
+                }
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "业务未通过"
+            },
+            "properties": [
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "text",
+                      "value": null
+                    },
+                    {
+                      "color": "orange",
+                      "value": 1
+                    }
+                  ]
+                }
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "基础设施故障"
+            },
+            "properties": [
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "text",
+                      "value": null
+                    },
+                    {
+                      "color": "red",
+                      "value": 1
+                    }
+                  ]
+                }
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "取消"
+            },
+            "properties": [
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "text",
+                      "value": null
+                    },
+                    {
+                      "color": "#C7D0E0",
+                      "value": 1
+                    }
+                  ]
+                }
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "在飞"
+            },
+            "properties": [
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "text",
+                      "value": null
+                    },
+                    {
+                      "color": "#5794F2",
+                      "value": 1
+                    }
+                  ]
+                }
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false,
+          "reducer": [
+            "sum"
+          ],
+          "countRows": false,
+          "fields": ""
+        },
+        "sortBy": [
+          {
+            "displayName": "已启动",
+            "desc": true
+          }
+        ]
+      }
+    },
+    {
+      "id": 13,
+      "type": "row",
+      "title": "阶段与卡点",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 32,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 14,
+      "type": "barchart",
+      "title": "阶段漏斗 · 进入各阶段的执行数",
+      "description": "进入各阶段的 execution_started 次数（含重试）。从数据准入到评分审计逐级变窄，变窄的位置就是批次流失点。",
+      "gridPos": {
+        "x": 0,
+        "y": 33,
+        "w": 8,
+        "h": 8
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "x5-loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "x5-loki"
+          },
+          "expr": "sum by (stage_cn, stage_order) (count_over_time({job=\"x5-pipeline\"} | json event, capability, stage | __error__=\"\" | event=\"execution_started\" | capability=~`${capability:regex}` | label_format stage_cn=`{{ if eq .stage \"data-qualification\" }}数据准入{{ else if eq .stage \"task-construction\" }}任务构造{{ else if eq .stage \"verifier-authoring\" }}验证器编写{{ else if eq .stage \"reward-hack-audit\" }}评分审计{{ else if eq .stage \"authoring\" }}编写沙箱{{ else }}{{ .stage }}{{ end }}` | label_format stage_order=`{{ if eq .stage \"data-qualification\" }}1{{ else if eq .stage \"task-construction\" }}2{{ else if eq .stage \"verifier-authoring\" }}3{{ else if eq .stage \"reward-hack-audit\" }}4{{ else }}9{{ end }}` [$__range]))",
+          "queryType": "instant",
+          "legendFormat": "{{stage_cn}}",
+          "editorMode": "code"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "labelsToFields",
+          "options": {}
+        },
+        {
+          "id": "sortBy",
+          "options": {
+            "sort": [
+              {
+                "field": "stage_order",
+                "desc": false
+              }
+            ]
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "stage_order": true
+            },
+            "renameByName": {
+              "Value": "执行数",
+              "Value #A": "执行数"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "min": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "custom": {
+            "fillOpacity": 85,
+            "lineWidth": 1,
+            "gradientMode": "none"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "horizontal",
+        "xTickLabelRotation": 0,
+        "showValue": "always",
+        "stacking": "none",
+        "groupWidth": 0.6,
+        "barWidth": 0.45,
+        "barRadius": 0.05,
+        "fullHighlight": false,
+        "legend": {
+          "showLegend": false,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "text": {
+          "valueSize": 12
+        }
+      }
+    },
+    {
+      "id": 15,
+      "type": "barchart",
+      "title": "阶段决策 · 每个阶段发生了什么",
+      "description": "按阶段统计 stage_decision 的判定：绿色=推进，红色=阶段未通过或准入拒绝。历史限域接受计入准入通过，旧 blocked 仍计入拒绝 / 历史阻塞。",
+      "gridPos": {
+        "x": 8,
+        "y": 33,
+        "w": 8,
+        "h": 8
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "x5-loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "x5-loki"
+          },
+          "expr": "sum by (stage_cn) (count_over_time({job=\"x5-pipeline\"} | json event, capability, stage, decision | __error__=\"\" | event=\"stage_decision\" | decision=~\"accept|accept_scoped\" | capability=~`${capability:regex}` | label_format stage_cn=`{{ if eq .stage \"data-qualification\" }}数据准入{{ else if eq .stage \"task-construction\" }}任务构造{{ else if eq .stage \"verifier-authoring\" }}验证器编写{{ else if eq .stage \"reward-hack-audit\" }}评分审计{{ else if eq .stage \"authoring\" }}编写沙箱{{ else }}{{ .stage }}{{ end }}` [$__range]))",
+          "queryType": "instant",
+          "legendFormat": "{{stage_cn}}",
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "loki",
+            "uid": "x5-loki"
+          },
+          "expr": "sum by (stage_cn) (count_over_time({job=\"x5-pipeline\"} | json event, capability, stage, decision | __error__=\"\" | event=\"stage_decision\" | decision=\"ready\" | capability=~`${capability:regex}` | label_format stage_cn=`{{ if eq .stage \"data-qualification\" }}数据准入{{ else if eq .stage \"task-construction\" }}任务构造{{ else if eq .stage \"verifier-authoring\" }}验证器编写{{ else if eq .stage \"reward-hack-audit\" }}评分审计{{ else if eq .stage \"authoring\" }}编写沙箱{{ else }}{{ .stage }}{{ end }}` [$__range]))",
+          "queryType": "instant",
+          "legendFormat": "{{stage_cn}}",
+          "editorMode": "code"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "loki",
+            "uid": "x5-loki"
+          },
+          "expr": "sum by (stage_cn) (count_over_time({job=\"x5-pipeline\"} | json event, capability, stage, decision | __error__=\"\" | event=\"stage_decision\" | decision=\"pass\" | capability=~`${capability:regex}` | label_format stage_cn=`{{ if eq .stage \"data-qualification\" }}数据准入{{ else if eq .stage \"task-construction\" }}任务构造{{ else if eq .stage \"verifier-authoring\" }}验证器编写{{ else if eq .stage \"reward-hack-audit\" }}评分审计{{ else if eq .stage \"authoring\" }}编写沙箱{{ else }}{{ .stage }}{{ end }}` [$__range]))",
+          "queryType": "instant",
+          "legendFormat": "{{stage_cn}}",
+          "editorMode": "code"
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "loki",
+            "uid": "x5-loki"
+          },
+          "expr": "sum by (stage_cn) (count_over_time({job=\"x5-pipeline\"} | json event, capability, stage, decision | __error__=\"\" | event=\"stage_decision\" | decision=\"fail\" | capability=~`${capability:regex}` | label_format stage_cn=`{{ if eq .stage \"data-qualification\" }}数据准入{{ else if eq .stage \"task-construction\" }}任务构造{{ else if eq .stage \"verifier-authoring\" }}验证器编写{{ else if eq .stage \"reward-hack-audit\" }}评分审计{{ else if eq .stage \"authoring\" }}编写沙箱{{ else }}{{ .stage }}{{ end }}` [$__range]))",
+          "queryType": "instant",
+          "legendFormat": "{{stage_cn}}",
+          "editorMode": "code"
+        },
+        {
+          "refId": "E",
+          "datasource": {
+            "type": "loki",
+            "uid": "x5-loki"
+          },
+          "expr": "sum by (stage_cn) (count_over_time({job=\"x5-pipeline\"} | json event, capability, stage, decision | __error__=\"\" | event=\"stage_decision\" | decision=~\"reject|blocked\" | capability=~`${capability:regex}` | label_format stage_cn=`{{ if eq .stage \"data-qualification\" }}数据准入{{ else if eq .stage \"task-construction\" }}任务构造{{ else if eq .stage \"verifier-authoring\" }}验证器编写{{ else if eq .stage \"reward-hack-audit\" }}评分审计{{ else if eq .stage \"authoring\" }}编写沙箱{{ else }}{{ .stage }}{{ end }}` [$__range]))",
+          "queryType": "instant",
+          "legendFormat": "{{stage_cn}}",
+          "editorMode": "code"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "labelsToFields",
+          "options": {}
+        },
+        {
+          "id": "joinByField",
+          "options": {
+            "byField": "stage_cn",
+            "mode": "outer"
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "Time 1": true,
+              "Time 2": true,
+              "Time 3": true,
+              "Time 4": true
+            },
+            "renameByName": {
+              "Value #A": "准入通过",
+              "Value #B": "构造就绪",
+              "Value #C": "验证 / 审计通过",
+              "Value #D": "阶段未通过",
+              "Value #E": "拒绝 / 历史阻塞"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "min": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "custom": {
+            "fillOpacity": 85,
+            "lineWidth": 1,
+            "gradientMode": "none"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+               "options": "准入通过"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "构造就绪"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+               "options": "验证 / 审计通过"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+               "options": "阶段未通过"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+               "options": "拒绝 / 历史阻塞"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "orientation": "vertical",
+        "xTickLabelRotation": 0,
+        "showValue": "always",
+        "stacking": "normal",
+        "groupWidth": 0.7,
+        "barWidth": 0.7,
+        "barRadius": 0.05,
+        "fullHighlight": false,
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "text": {
+          "valueSize": 12
+        }
+      }
+    },
+    {
+      "id": 16,
+      "type": "table",
+      "title": "阶段重试分布",
+      "description": "按阶段与异常类型统计已安排的重试；集中在同一阶段/异常时优先排查该依赖。重试不等于恢复成功。",
+      "gridPos": {
+        "x": 16,
+        "y": 33,
+        "w": 8,
+        "h": 8
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "x5-loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "x5-loki"
+          },
+          "expr": "sum by (stage_cn, cause_type) (count_over_time({job=\"x5-pipeline\"} | json event, capability, stage, cause_type | __error__=\"\" | event=\"stage_retry_scheduled\" | capability=~`${capability:regex}` | label_format stage_cn=`{{ if eq .stage \"data-qualification\" }}数据准入{{ else if eq .stage \"task-construction\" }}任务构造{{ else if eq .stage \"verifier-authoring\" }}验证器编写{{ else if eq .stage \"reward-hack-audit\" }}评分审计{{ else if eq .stage \"authoring\" }}编写沙箱{{ else }}{{ .stage }}{{ end }}` [$__range]))",
+          "queryType": "instant",
+          "legendFormat": "",
+          "editorMode": "code"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "indexByName": {
+              "stage_cn": 0,
+              "cause_type": 1,
+              "Value #A": 2,
+              "Value": 2
+            },
+            "renameByName": {
+              "stage_cn": "阶段",
+              "cause_type": "异常",
+              "Value": "次数",
+              "Value #A": "次数"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "custom": {
+            "align": "center",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "inspect": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "阶段"
+            },
+            "properties": [
+              {
+                "id": "custom.align",
+                "value": "left"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "异常"
+            },
+            "properties": [
+              {
+                "id": "custom.align",
+                "value": "left"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "次数"
+            },
+            "properties": [
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "#B877D9",
+                      "value": null
+                    }
+                  ]
+                }
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false,
+          "reducer": [
+            "sum"
+          ],
+          "countRows": false,
+          "fields": ""
+        },
+        "sortBy": [
+          {
+            "displayName": "次数",
+            "desc": true
+          }
+        ]
+      }
+    },
+    {
+      "id": 17,
+      "type": "row",
+      "title": "故障归因",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 41,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 18,
+      "type": "barchart",
+      "title": "终态故障归因",
+      "description": "run_failure 的组件与异常类型（只算基础设施终态故障）。UnknownApiError 不等于 HTTP 403；有 http_status 时见下方日志。",
+      "gridPos": {
+        "x": 0,
+        "y": 42,
+        "w": 9,
+        "h": 8
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "x5-loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "x5-loki"
+          },
+          "expr": "sum by (cause) (count_over_time({job=\"x5-pipeline\"} | json event, capability, component, cause_type, reason | __error__=\"\" | event=\"run_failure\" | reason=\"infrastructure_error\" | capability=~`${capability:regex}` | label_format component_cn=`{{ if eq .component \"model_gateway\" }}模型网关{{ else if eq .component \"e2b\" }}E2B{{ else }}{{ .component }}{{ end }}` | label_format cause=`{{ .component_cn }} · {{ .cause_type }}` [$__range]))",
+          "queryType": "instant",
+          "legendFormat": "{{cause}}",
+          "editorMode": "code"
+        }
+      ],
+      "transformations": [],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "min": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "red"
+          },
+          "custom": {
+            "fillOpacity": 85,
+            "lineWidth": 1,
+            "gradientMode": "none"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "horizontal",
+        "xTickLabelRotation": 0,
+        "showValue": "always",
+        "stacking": "none",
+        "groupWidth": 0.6,
+        "barWidth": 0.45,
+        "barRadius": 0.05,
+        "fullHighlight": false,
+        "legend": {
+          "showLegend": false,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "text": {
+          "valueSize": 12
+        }
+      }
+    },
+    {
+      "id": 19,
+      "type": "timeseries",
+      "title": "RPC 失败趋势 · 含自动重试",
+      "description": "按组件与操作统计 rpc_failed。它比终态故障多，用于看依赖抖动；尖峰后终态故障不涨说明重试吸收了。首次补采旧日志会在采集时间形成尖峰，不代表当时真实故障；原始发生时间看 JSON 的 at。",
+      "gridPos": {
+        "x": 9,
+        "y": 42,
+        "w": 15,
+        "h": 8
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "x5-loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "x5-loki"
+          },
+          "expr": "sum by (rpc) (count_over_time({job=\"x5-pipeline\"} | json event, capability, component, operation | __error__=\"\" | event=\"rpc_failed\" | capability=~`${capability:regex}` | label_format component_cn=`{{ if eq .component \"model_gateway\" }}模型网关{{ else if eq .component \"e2b\" }}E2B{{ else }}{{ .component }}{{ end }}` | label_format rpc=`{{ .component_cn }} · {{ .operation }}` [5m]))",
+          "queryType": "range",
+          "legendFormat": "{{rpc}}",
+          "editorMode": "code"
+        }
+      ],
+      "interval": "5m",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "decimals": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "spanNulls": true,
+            "showPoints": "never",
+            "pointSize": 5,
+            "axisPlacement": "auto",
+            "axisLabel": "",
+            "axisColorMode": "text",
+            "axisBorderShow": false,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "barAlignment": 0,
+            "barWidthFactor": 0.7,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "模型网关 · agent.run"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^E2B"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 20,
+      "type": "logs",
+      "title": "最近终态基础设施故障",
+      "description": "最近 100 条终态基础设施故障。复制 run_id 到顶部检索框，可查看该运行的完整事件时间线。",
+      "gridPos": {
+        "x": 0,
+        "y": 50,
+        "w": 24,
+        "h": 8
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "x5-loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "x5-loki"
+          },
+          "expr": "{job=\"x5-pipeline\"} | json | __error__=\"\" | event=\"run_failure\" | reason=\"infrastructure_error\" | capability=~`${capability:regex}`",
+          "queryType": "range",
+          "legendFormat": "",
+          "editorMode": "code"
+        }
+      ],
+      "options": {
+        "showTime": true,
+        "showLabels": false,
+        "showCommonLabels": false,
+        "wrapLogMessage": true,
+        "prettifyLogMessage": true,
+        "enableLogDetails": true,
+        "dedupStrategy": "none",
+        "sortOrder": "Descending"
+      }
+    },
+    {
+      "id": 21,
+      "type": "row",
+      "title": "实时运行",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 58,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 22,
+      "type": "table",
+      "title": "在飞运行 · 最近 10 分钟心跳",
+      "description": "最近 10 分钟有 agent_progress 心跳的 run，按心跳数排序。整行消失说明该 run 已无新心跳，可结合右侧“最近阶段事件”判断是否卡住。",
+      "gridPos": {
+        "x": 0,
+        "y": 59,
+        "w": 11,
+        "h": 9
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "x5-loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "x5-loki"
+          },
+          "expr": "sum by (run_id, capability, stage_short) (count_over_time({job=\"x5-pipeline\"} | json event, run_id, capability, stage | __error__=\"\" | event=\"agent_progress\" | capability=~`${capability:regex}` | label_format stage_short=`{{ if eq .stage \"data-qualification\" }}准入{{ else if eq .stage \"task-construction\" }}构造{{ else if eq .stage \"verifier-authoring\" }}验证器{{ else if eq .stage \"reward-hack-audit\" }}审计{{ else }}{{ .stage }}{{ end }}` [10m]))",
+          "queryType": "instant",
+          "legendFormat": "",
+          "editorMode": "code"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "indexByName": {
+              "capability": 0,
+              "run_id": 1,
+              "stage_short": 2,
+              "Value #A": 3,
+              "Value": 3
+            },
+            "renameByName": {
+              "run_id": "Run ID",
+              "capability": "能力",
+              "stage_short": "阶段",
+              "Value": "心跳数",
+              "Value #A": "心跳数"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "custom": {
+            "align": "center",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "inspect": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Run ID"
+            },
+            "properties": [
+              {
+                "id": "custom.align",
+                "value": "left"
+              },
+              {
+                "id": "custom.width",
+                "value": 320
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "能力"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 82
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "阶段"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 82
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "心跳数"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 88
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false,
+          "reducer": [
+            "sum"
+          ],
+          "countRows": false,
+          "fields": ""
+        },
+        "sortBy": [
+          {
+            "displayName": "心跳数",
+            "desc": true
+          }
+        ]
+      }
+    },
+    {
+      "id": 23,
+      "type": "logs",
+      "title": "最近阶段事件",
+      "description": "最近的运行/阶段开始结束、决策、重试和故障；已排除高频 agent_progress 心跳。",
+      "gridPos": {
+        "x": 11,
+        "y": 59,
+        "w": 13,
+        "h": 9
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "x5-loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "x5-loki"
+          },
+          "expr": "{job=\"x5-pipeline\"} | json | __error__=\"\" | event=~\"run_started|execution_started|execution_finished|stage_decision|stage_retry_scheduled|stage_artifact_repair_requested|stage_artifact_repaired|audit_stage_error|run_failure|run_finished|agent_idle|sandbox_lease_failed\" | capability=~`${capability:regex}`",
+          "queryType": "range",
+          "legendFormat": "",
+          "editorMode": "code"
+        }
+      ],
+      "options": {
+        "showTime": true,
+        "showLabels": false,
+        "showCommonLabels": false,
+        "wrapLogMessage": true,
+        "prettifyLogMessage": true,
+        "enableLogDetails": true,
+        "dedupStrategy": "none",
+        "sortOrder": "Descending"
+      }
+    },
+    {
+      "id": 24,
+      "type": "row",
+      "title": "说明与事件检索",
+      "collapsed": true,
+      "gridPos": {
+        "x": 0,
+        "y": 68,
+        "w": 24,
+        "h": 1
+      },
+      "panels": [
+        {
+          "id": 25,
+          "type": "text",
+          "title": "读数说明与下钻",
+          "gridPos": {
+            "x": 0,
+            "y": 69,
+            "w": 24,
+            "h": 8
+          },
+          "options": {
+            "mode": "markdown",
+            "code": {
+              "language": "plaintext",
+              "showLineNumbers": false,
+              "showMiniMap": false
+            },
+            "content": "### 这个看板看什么\n- **顶部时间范围就是批次窗口。** 把范围对准批次起止，所有面板即只统计该批次；跨批次查看时不要比较绝对数。\n- **已启动** = `run_started` 次数（重试会新建 run）；**完成率 = 已结束 ÷ 已启动**；**在飞** = 最近 10 分钟仍有 `agent_progress` 心跳的 run。\n- **四种互斥终态**：通过 `passed` / 业务未通过 `failed`（如准入阻塞）/ 基础设施故障 `error` 且非取消 / 取消 `reason=cancelled`。\n- **`run_failure` 只用于故障归因**，不与同一次运行的 RPC 或阶段失败叠加；**`rpc_failed` 包含自动重试**，不是终态失败数。\n- **空白 / No data 不等于 0，也不等于正常**；它只表示该窗口内没有该类事件。本看板只看已启动的 run，排队中、尚未启动的组合不在统计内。\n\n### 下钻\n- 逐 case（论文 × 能力）与 Harbor 轨迹：[8092 运行总览](http://127.0.0.1:8092/x5)\n- 原始事件：下方“运行事件时间线”，或 **Explore → X5 Loki**：\n  ```logql\n  {job=\"x5-pipeline\"} | json | run_id=\"<run-id>\"\n  {job=\"x5-pipeline\"} | json | event=\"run_failure\" | component=\"model_gateway\"\n  ```\n- 时间轴使用 **Alloy 采集时间**；JSON 里的 `at` 是原始发生时间。补采旧文件时会整体前移。\n"
+          }
+        },
+        {
+          "id": 26,
+          "type": "logs",
+          "title": "运行事件时间线（按 Run ID 前缀）",
+          "description": "输入顶部“检索 · Run ID 前缀”过滤；留空显示最新事件。已排除 agent_progress 心跳。",
+          "gridPos": {
+            "x": 0,
+            "y": 77,
+            "w": 24,
+            "h": 10
+          },
+          "datasource": {
+            "type": "loki",
+            "uid": "x5-loki"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "loki",
+                "uid": "x5-loki"
+              },
+              "expr": "{job=\"x5-pipeline\"} | json | __error__=\"\" | event!=\"agent_progress\" | run_id=~`^${run_id:regex}.*$` | capability=~`${capability:regex}`",
+              "queryType": "range",
+              "legendFormat": "",
+              "editorMode": "code"
+            }
+          ],
+          "options": {
+            "showTime": true,
+            "showLabels": false,
+            "showCommonLabels": false,
+            "wrapLogMessage": true,
+            "prettifyLogMessage": true,
+            "enableLogDetails": true,
+            "dedupStrategy": "none",
+            "sortOrder": "Descending"
+          }
+        }
+      ]
+    }
+  ]
+}

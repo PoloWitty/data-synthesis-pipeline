@@ -1,0 +1,44 @@
+# Python environments and caches
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Local credentials and TLS material
+.env
+.env.*
+!.env.example
+.netrc
+*.key
+*.pem
+*.p12
+*.pfx
+/.local/
+
+# Local analysis, runs, and observability data
+/analysis/
+/jobs/
+/runs/
+/checkpoints/
+/inbox/
+/outbox/
+/intermediates/
+/deliverables/
+*.log
+*.pid
+/.x5-observability/
+
+# Deployment-specific E2B quickstart bundle
+/e2b-quickstart/
+
+# Private skills, benchmark material, and workspaces
+/pipeline-skills/
+/task-cases/
+/harbor-tasks/
+/[xX]5-benchmark-shortlist*
+/agent_workspace/
