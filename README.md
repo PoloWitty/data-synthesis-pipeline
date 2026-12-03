@@ -1,6 +1,8 @@
 # Analysis Pipeline Runner
 
-The X5 pipeline turns approved research inputs into Harbor task packages. It
+> (Work in Process) This is a general data sysnthesis pipeline which turn research paper into RL harbor task package.
+
+The pipeline turns approved research inputs into Harbor task packages. It
 qualifies the inputs, builds and verifies a candidate, runs an independent audit,
 and calibrates the accepted package before delivery.
 
