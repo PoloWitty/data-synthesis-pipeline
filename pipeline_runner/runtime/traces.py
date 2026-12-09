@@ -14,6 +14,7 @@ from uuid import uuid4
 from ..packaging.artifacts import ArtifactError
 
 TRACE_DIRECTORY = "authoring-traces"
+BLIND_SOLVE_TRACE_DIRECTORY = "blind-solve-traces"
 VERIFIER_TRACE_DIRECTORY = "verifier-traces"
 AUDIT_TRACE_DIRECTORY = "audit-traces"
 LEGACY_TRACE = "latest-authoring-trace.tar.gz"

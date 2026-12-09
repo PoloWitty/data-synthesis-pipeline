@@ -7,7 +7,7 @@ from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from pipeline_runner.backends.e2b import E2BBackend, E2BStage
+from pipeline_runner.backends.e2b import E2BBackend, E2BStage, VerifierModel
 from pipeline_runner.backends.egress import RELAY_URL, ModelEndpoint
 
 
@@ -30,9 +30,12 @@ class LocalWorkspace:
 
 
 class LocalStage(E2BStage):
-    async def _read_archive(self, path, limit):
+    async def _read_archive(self, path, limit, *, destination=None):
         data = Path(path).read_bytes()
         assert len(data) <= limit
+        if destination is not None:
+            destination.write(data)
+            return None
         return data
 
 
@@ -41,22 +44,44 @@ class SharedWorkspaceTest(unittest.IsolatedAsyncioTestCase):
         from harbor.models.agent.context import AgentContext
 
         upstream = "https://api.example.test/anthropic"
+        verifier = VerifierModel("vendor/test-verifier-model", ModelEndpoint.parse("https://verify.example.test"),
+                                 "verifier-test-token")
         backend = E2BBackend(template="template", pool="pilot", model="test-model", timeout=60,
-                             claude_user="agent", model_endpoint=ModelEndpoint.parse(upstream), max_turns=40)
+                             claude_user="agent", model_endpoint=ModelEndpoint.parse(upstream), max_turns=40,
+                             verifier=verifier)
         sandbox = SimpleNamespace(sandbox_id="test-vm")
         with tempfile.TemporaryDirectory() as td, patch.dict("os.environ", {
             "ANTHROPIC_BASE_URL": upstream, "ANTHROPIC_AUTH_TOKEN": "test-token",
+            "ANTHROPIC_API_KEY": "primary-key", "CLAUDE_CODE_OAUTH_TOKEN": "primary-oauth",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "primary-haiku",
             "LITELLM_LOCAL_MODEL_COST_MAP": "True",
         }, clear=True):
-            stage = backend.stage(SimpleNamespace(sandbox=sandbox), "/tmp/mock", Path(td), "task-construction")
-            agent = stage.agent
-            agent.environment_logs_dir = PurePosixPath("/tmp/mock/session")
-            with patch.object(agent, "exec_as_agent", new_callable=AsyncMock) as execute:
-                await agent.run("Fixture prompt", object(), AgentContext())
-            env = next(call.kwargs["env"] for call in execute.await_args_list
-                       if "--output-format=stream-json" in call.kwargs["command"])
-            self.assertEqual(env["ANTHROPIC_BASE_URL"], RELAY_URL)
-            self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], "test-token")
+            async def agent_env(role):
+                stage = backend.stage(SimpleNamespace(sandbox=sandbox), "/tmp/mock", Path(td), role)
+                agent = stage.agent
+                agent.environment_logs_dir = PurePosixPath("/tmp/mock/session")
+                with patch.object(agent, "exec_as_agent", new_callable=AsyncMock) as execute:
+                    await agent.run("Fixture prompt", object(), AgentContext())
+                return next(call.kwargs["env"] for call in execute.await_args_list
+                            if "--output-format=stream-json" in call.kwargs["command"])
+
+            build_env = await agent_env("task-construction")
+            self.assertEqual(build_env["ANTHROPIC_BASE_URL"], RELAY_URL)
+            self.assertEqual(build_env["ANTHROPIC_API_KEY"], "primary-key")
+            verify_env = await agent_env("verifier-authoring")
+            self.assertEqual(verify_env["ANTHROPIC_BASE_URL"], RELAY_URL)
+            self.assertEqual(verify_env["ANTHROPIC_AUTH_TOKEN"], "verifier-test-token")
+            self.assertFalse(verify_env.get("ANTHROPIC_API_KEY"))
+            self.assertFalse(verify_env.get("CLAUDE_CODE_OAUTH_TOKEN"))
+            self.assertEqual(verify_env["ANTHROPIC_MODEL"], verifier.model)
+            self.assertEqual(verify_env["ANTHROPIC_DEFAULT_HAIKU_MODEL"], verifier.model)
+
+            backend.verifier = VerifierModel("deepseek-flash-1017", backend.model_endpoint, None)
+            with patch.dict("os.environ", {"ANTHROPIC_API_KEY": "", "CLAUDE_CODE_OAUTH_TOKEN": ""}):
+                primary_verify_env = await agent_env("verifier-authoring")
+            self.assertEqual(primary_verify_env["ANTHROPIC_BASE_URL"], RELAY_URL)
+            self.assertEqual(primary_verify_env["ANTHROPIC_AUTH_TOKEN"], "test-token")
+            self.assertEqual(primary_verify_env["ANTHROPIC_MODEL"], "deepseek-flash-1017")
 
     async def test_pinned_harbor_uses_per_stage_config_and_does_not_resume(self):
         from harbor.agents.installed.claude_code import ClaudeCode

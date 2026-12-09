@@ -7,9 +7,10 @@ import re
 
 _TOKENS = tuple(
     "event capability execution stage phase status reason decision error_phase error_type cause_type "
-    "operation component cleanup_status infrastructure_status trace_status watchdog probe".split()
+    "operation component cleanup_status infrastructure_status trace_status watchdog probe "
+    "transport transfer_kind direction".split()
 )
-_COUNTERS = ("outer", "inner", "attempt", "http_status", "retryable")
+_COUNTERS = ("outer", "inner", "attempt", "http_status", "retryable", "transfer_bytes", "duration_ms")
 _IDENTIFIERS = ("run_id", "sandbox", "request_id")
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 _TOKEN = re.compile(r"[A-Za-z0-9_.-]{1,80}")

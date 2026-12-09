@@ -8,6 +8,7 @@ symlink refusal and cleanup scope are exercised as real filesystem operations.
 import asyncio
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -22,6 +23,7 @@ from pipeline_runner.backends.scratch_nfs import (
     CHECKPOINT_LIMIT,
     CHECKPOINT_NAMESPACE,
     CHECKPOINT_SNAPSHOT,
+    CONTROLLER_SCRATCH_NAMESPACE,
     LEGACY_SCRATCH_NAMESPACE,
     LEGACY_SCRATCH_SNAPSHOT,
     MOUNT_DIR,
@@ -30,6 +32,7 @@ from pipeline_runner.backends.scratch_nfs import (
     NFS_SERVER,
     NFS_SOURCE,
     CheckpointNFS,
+    MountedScratchNFS,
     validate_batch,
     validate_run_id,
 )
@@ -231,6 +234,7 @@ class ValidationTest(unittest.TestCase):
 
     def test_mount_is_pinned_to_the_assigned_subdirectory(self):
         self.assertEqual(NFS_SOURCE, f"{NFS_SERVER}:{NFS_EXPORT}")
+        self.assertTrue(NFS_EXPORT.startswith("/"))
         self.assertEqual(MOUNT_DIR, "/mnt/x5-checkpoint")
         self.assertIn("rw,vers=3,tcp", MOUNT_OPTIONS)
         self.assertIn("soft,timeo=150,retrans=2", MOUNT_OPTIONS)
@@ -278,7 +282,7 @@ class StorageLifecycleTest(ScratchTestCase):
         self.assertIn(f"-o {MOUNT_OPTIONS}", command)
         self.assertIn(NFS_SOURCE, command)
         self.assertIn("findmnt -n -o SOURCE", command)
-        self.assertNotIn(NFS_SERVER + ":/unassigned-export ", command)
+        self.assertNotIn(NFS_SERVER + ":/exports ", command)
         self.assertTrue(all(
             kwargs["user"] == "root"
             for command, kwargs in sandbox.calls
@@ -305,7 +309,7 @@ class StorageLifecycleTest(ScratchTestCase):
         self.assert_cleaned(sandbox)
 
     async def test_a_mount_from_another_export_is_refused(self):
-        store, fleet, create = self.make(mount_source=f"{NFS_SERVER}:/unassigned-export")
+        store, fleet, create = self.make(mount_source=f"{NFS_SERVER}:/exports")
         with patch.dict("sys.modules", e2b_modules(create)):
             async with store.session("a" * 32) as stash:
                 with self.assertRaises(InfrastructureFailure) as caught:
@@ -634,7 +638,7 @@ class CleanApiTest(ScratchTestCase):
         sandbox = fleet.instances[0]
         command = [command for command, _ in sandbox.calls if "# x5-checkpoint-clean" in command][0]
         self.assertIn(f"python3 - {MOUNT_DIR} batch-1 1 <<'PY'", command)
-        self.assertNotIn("/unassigned-export", command.split("<<'PY'")[0])
+        self.assertNotIn(NFS_EXPORT, command.split("<<'PY'")[0])
         self.assert_cleaned(sandbox)
 
     async def test_clean_rejects_a_report_for_another_batch(self):
@@ -674,6 +678,259 @@ class CleanApiTest(ScratchTestCase):
                     await store.clean(apply=value)
         self.assertEqual(create.await_count, 0)
         self.assertEqual(fleet.instances, [])
+
+
+class MountedScratchNFSTest(unittest.IsolatedAsyncioTestCase):
+    """Local regressions for the controller-mounted NFS backend.
+
+    These tests never create an E2B VM and never read credentials; the same
+    probe/commit/clean programs run as local subprocesses against a temporary
+    directory that stands in for the already-mounted NFS root.
+    """
+
+    def setUp(self):
+        self.temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = self.temp / "mount"
+        self.root.mkdir()
+
+    def store(self, batch="batch-1"):
+        return MountedScratchNFS(self.root, batch)
+
+    def target(self, run_id, namespace=CHECKPOINT_NAMESPACE,
+               snapshot=CHECKPOINT_SNAPSHOT):
+        return (
+            self.root / CONTROLLER_SCRATCH_NAMESPACE / namespace
+            / "batch-1" / run_id / snapshot
+        )
+
+    def test_constructor_creates_a_private_controller_owned_parent(self):
+        store = MountedScratchNFS(self.root, "batch-1")
+        self.assertEqual((store.root, store.batch), (self.root, "batch-1"))
+        self.assertEqual(
+            store.directory, self.root / CONTROLLER_SCRATCH_NAMESPACE,
+        )
+        self.assertEqual(stat_mode(store.directory), 0o700)
+        self.assertEqual(store.directory.stat().st_uid, os.geteuid())
+
+    def test_constructor_requires_a_real_absolute_root_and_batch(self):
+        link = self.temp / "link"
+        link.symlink_to(self.root, target_is_directory=True)
+        file = self.temp / "file"
+        file.write_text("not a mount")
+        for value in (link, file, Path("relative"), self.temp / "missing"):
+            with self.subTest(value=str(value)), self.assertRaises(ValueError):
+                MountedScratchNFS(value, "batch-1")
+        with self.assertRaises(ValueError):
+            MountedScratchNFS(self.root, "../batch")
+        self.assertFalse((self.root / CONTROLLER_SCRATCH_NAMESPACE).exists())
+
+    def test_constructor_refuses_an_existing_non_private_parent(self):
+        directory = self.root / CONTROLLER_SCRATCH_NAMESPACE
+        directory.mkdir()
+        os.chmod(directory, 0o755)
+        with self.assertRaises(ValueError):
+            MountedScratchNFS(self.root, "batch-1")
+        self.assertEqual(stat_mode(directory), 0o755)
+
+    def test_constructor_refuses_a_symlinked_controller_parent(self):
+        outside = self.temp / "outside"
+        outside.mkdir()
+        (self.root / CONTROLLER_SCRATCH_NAMESPACE).symlink_to(
+            outside, target_is_directory=True,
+        )
+        with self.assertRaises(ValueError):
+            MountedScratchNFS(self.root, "batch-1")
+        self.assertEqual(list(outside.iterdir()), [])
+
+    async def test_session_rejects_an_invalid_checkpoint_id_before_any_io(self):
+        store = self.store()
+        with self.assertRaises(ValueError):
+            async with store.session("not-a-checkpoint"):
+                self.fail("an invalid checkpoint id must not open a session")
+        self.assertEqual(list(store.directory.iterdir()), [])
+
+    async def test_save_and_load_round_trip_through_the_canonical_path(self):
+        store = self.store()
+        run_id = "a" * 32
+        async with store.session(run_id) as stash:
+            self.assertIsNone(await stash.load())
+            await stash.save(b"first")
+            self.assertEqual(await stash.load(), b"first")
+            await stash.save(bytearray(b"second"))
+            self.assertEqual(await stash.load(), b"second")
+        target = self.target(run_id)
+        self.assertEqual(target.read_bytes(), b"second")
+        self.assertEqual(stat_mode(target), 0o600)
+        self.assertEqual(stat_mode(target.parent), 0o700)
+        self.assertEqual(
+            sorted(path.name for path in target.parent.iterdir()),
+            [CHECKPOINT_SNAPSHOT],
+        )
+
+    async def test_load_falls_back_to_legacy_only_until_a_canonical_snapshot_exists(self):
+        store = self.store()
+        run_id = "b" * 32
+        legacy = self.target(
+            run_id, LEGACY_SCRATCH_NAMESPACE, LEGACY_SCRATCH_SNAPSHOT,
+        )
+        legacy.parent.mkdir(parents=True)
+        legacy.write_bytes(b"legacy")
+        async with store.session(run_id) as stash:
+            self.assertEqual(await stash.load(), b"legacy")
+            await stash.save(b"canonical")
+            self.assertEqual(await stash.load(), b"canonical")
+        self.assertEqual(legacy.read_bytes(), b"legacy")
+        self.assertEqual(self.target(run_id).read_bytes(), b"canonical")
+
+    async def test_load_refuses_a_symlinked_snapshot_without_falling_back(self):
+        store = self.store()
+        run_id = "c" * 32
+        legacy = self.target(
+            run_id, LEGACY_SCRATCH_NAMESPACE, LEGACY_SCRATCH_SNAPSHOT,
+        )
+        legacy.parent.mkdir(parents=True)
+        legacy.write_bytes(b"legacy")
+        outside = self.temp / "outside"
+        outside.write_bytes(b"secret")
+        target = self.target(run_id)
+        target.parent.mkdir(parents=True)
+        target.symlink_to(outside)
+        with self.assertRaises(InfrastructureFailure) as caught:
+            async with store.session(run_id) as stash:
+                await stash.load()
+        self.assertEqual(caught.exception.cause_type, "SnapshotInvalid")
+        self.assertFalse(caught.exception.retryable)
+        self.assertEqual(caught.exception.component, "nfs")
+        self.assertEqual(outside.read_bytes(), b"secret")
+
+    async def test_load_does_not_probe_root_level_storage_vm_namespaces(self):
+        run_id = "4" * 32
+        old = self.root / CHECKPOINT_NAMESPACE / "batch-1" / run_id
+        old.mkdir(parents=True)
+        (old / CHECKPOINT_SNAPSHOT).write_bytes(b"root-owned old")
+        old_legacy = self.root / LEGACY_SCRATCH_NAMESPACE / "batch-1" / run_id
+        old_legacy.mkdir(parents=True)
+        (old_legacy / LEGACY_SCRATCH_SNAPSHOT).write_bytes(b"root-owned legacy")
+        store = self.store()
+        async with store.session(run_id) as stash:
+            self.assertIsNone(await stash.load())
+        self.assertEqual((old / CHECKPOINT_SNAPSHOT).read_bytes(), b"root-owned old")
+        self.assertEqual(
+            (old_legacy / LEGACY_SCRATCH_SNAPSHOT).read_bytes(),
+            b"root-owned legacy",
+        )
+
+    async def test_load_refuses_a_symlinked_batch_directory(self):
+        store = self.store()
+        run_id = "d" * 32
+        namespace = store.directory / CHECKPOINT_NAMESPACE
+        namespace.mkdir()
+        outside = self.temp / "outside-batch"
+        (outside / run_id).mkdir(parents=True)
+        (outside / run_id / CHECKPOINT_SNAPSHOT).write_bytes(b"secret")
+        (namespace / "batch-1").symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(InfrastructureFailure) as caught:
+            async with store.session(run_id) as stash:
+                await stash.load()
+        self.assertEqual(caught.exception.cause_type, "SnapshotInvalid")
+        self.assertEqual(
+            (outside / run_id / CHECKPOINT_SNAPSHOT).read_bytes(), b"secret",
+        )
+
+    async def test_load_rejects_a_snapshot_over_the_checkpoint_limit(self):
+        store = self.store()
+        run_id = "e" * 32
+        target = self.target(run_id)
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b"12345")
+        with patch.object(scratch_nfs, "CHECKPOINT_LIMIT", 4):
+            with self.assertRaises(InfrastructureFailure) as caught:
+                async with store.session(run_id) as stash:
+                    await stash.load()
+        self.assertEqual(caught.exception.cause_type, "SnapshotTooLarge")
+        self.assertFalse(caught.exception.retryable)
+
+    async def test_save_rejects_invalid_payloads_before_touching_storage(self):
+        store = self.store()
+        run_id = "f" * 32
+        async with store.session(run_id) as stash:
+            for value in ("text", memoryview(b"x"), None, 7):
+                with self.subTest(value=type(value).__name__), self.assertRaises(TypeError):
+                    await stash.save(value)
+            with self.assertRaises(ValueError):
+                await stash.save(b"")
+        self.assertEqual(list(store.directory.iterdir()), [])
+        with patch.object(scratch_nfs, "CHECKPOINT_LIMIT", 4):
+            async with store.session(run_id) as stash:
+                with self.assertRaises(ValueError):
+                    await stash.save(b"12345")
+        self.assertEqual(list(store.directory.iterdir()), [])
+
+    async def test_commit_rejection_keeps_the_last_good_snapshot(self):
+        store = self.store()
+        run_id = "1" * 32
+        async with store.session(run_id) as stash:
+            await stash.save(b"last good")
+            with patch.object(scratch_nfs, "_COMMIT", "import sys; sys.exit(3)"):
+                with self.assertRaises(InfrastructureFailure) as caught:
+                    await stash.save(b"new")
+            self.assertEqual(caught.exception.cause_type, "SnapshotRejected")
+            self.assertFalse(caught.exception.retryable)
+            self.assertEqual(caught.exception.component, "nfs")
+            self.assertEqual(await stash.load(), b"last good")
+        self.assertEqual(self.target(run_id).read_bytes(), b"last good")
+
+    async def test_a_hung_commit_is_killed_at_the_operation_deadline(self):
+        store = self.store()
+        run_id = "2" * 32
+        with patch.object(scratch_nfs, "_COMMIT", "import time; time.sleep(30)"), \
+                patch.object(scratch_nfs, "COMMAND_TIMEOUT", 0.1):
+            async with store.session(run_id) as stash:
+                with self.assertRaises(InfrastructureFailure) as caught:
+                    await stash.save(b"payload")
+        self.assertEqual(caught.exception.cause_type, "ProgramTimeout")
+        self.assertTrue(caught.exception.retryable)
+        self.assertEqual(caught.exception.component, "nfs")
+        self.assertFalse((store.directory / CHECKPOINT_NAMESPACE).exists())
+
+    async def test_clean_is_scoped_to_the_controller_parent(self):
+        store = self.store()
+        run_id = "3" * 32
+        async with store.session(run_id) as stash:
+            await stash.save(b"clean me")
+        old = self.root / CHECKPOINT_NAMESPACE / "batch-1" / run_id
+        old.mkdir(parents=True)
+        (old / CHECKPOINT_SNAPSHOT).write_bytes(b"root-owned old")
+        old_legacy = self.root / LEGACY_SCRATCH_NAMESPACE / "batch-1" / run_id
+        old_legacy.mkdir(parents=True)
+        (old_legacy / LEGACY_SCRATCH_SNAPSHOT).write_bytes(b"root-owned legacy")
+        unknown = store.directory / "unknown"
+        unknown.mkdir()
+        (unknown / "keep").write_text("keep")
+        with self.assertRaises(TypeError):
+            await store.clean(apply=1)
+        dry = await store.clean()
+        self.assertFalse(dry["apply"])
+        self.assertIn(
+            {"namespace": CHECKPOINT_NAMESPACE, "run": run_id,
+             "name": CHECKPOINT_SNAPSHOT, "reason": "snapshot"},
+            dry["files"],
+        )
+        self.assertTrue(self.target(run_id).exists())
+        applied = await store.clean(apply=True)
+        self.assertTrue(applied["apply"])
+        self.assertFalse(self.target(run_id).exists())
+        self.assertFalse(
+            (store.directory / CHECKPOINT_NAMESPACE / "batch-1" / run_id).exists(),
+        )
+        self.assertEqual((old / CHECKPOINT_SNAPSHOT).read_bytes(), b"root-owned old")
+        self.assertEqual(
+            (old_legacy / LEGACY_SCRATCH_SNAPSHOT).read_bytes(),
+            b"root-owned legacy",
+        )
+        self.assertTrue((unknown / "keep").exists())
+        async with store.session(run_id) as stash:
+            self.assertIsNone(await stash.load())
 
 
 class RemoteProgramTest(unittest.TestCase):

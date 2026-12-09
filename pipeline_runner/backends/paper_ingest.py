@@ -23,7 +23,7 @@ from pathlib import PurePosixPath
 from uuid import uuid4
 
 from ..packaging.artifacts import (
-    MAX_BYTES, MAX_FILES, ArtifactError, tree_files,
+    PAPER_MAX_BYTES, PAPER_MAX_FILES, ArtifactError, tree_files,
 )
 from ..runtime.failures import InfrastructureFailure, rpc
 from .paper_nfs import (
@@ -38,6 +38,7 @@ MOUNT_TIMEOUT = 75
 MOUNT_CHECK_TIMEOUT = 30
 COMMAND_TIMEOUT = 180
 UPLOAD_TIMEOUT = 300
+UPLOAD_CHUNK = 48 * 1024 * 1024
 CLEANUP_TIMEOUT = 60
 SANDBOX_CLEANUP_TIMEOUT = 30
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
@@ -187,6 +188,54 @@ main()
 '''
 
 
+async def _upload_file(sandbox, path, target):
+    """Upload one paper file, splitting large files below the Files API cap."""
+    if path.stat().st_size <= UPLOAD_CHUNK:
+        with path.open("rb") as stream:
+            await _bounded_rpc(
+                "paper_ingest.files_write",
+                lambda stream=stream, target=target: sandbox.files.write(
+                    target, stream, user="root",
+                ),
+                sandbox=sandbox.sandbox_id, timeout=UPLOAD_TIMEOUT,
+            )
+        return
+    parts = []
+    try:
+        with path.open("rb") as stream:
+            for index in range(0, (path.stat().st_size + UPLOAD_CHUNK - 1) // UPLOAD_CHUNK):
+                chunk = stream.read(UPLOAD_CHUNK)
+                if not chunk:
+                    break
+                part = f"{target}.x5-part-{index:04d}"
+                await _bounded_rpc(
+                    "paper_ingest.files_write",
+                    lambda chunk=chunk, part=part: sandbox.files.write(
+                        part, chunk, user="root",
+                    ),
+                    sandbox=sandbox.sandbox_id, timeout=UPLOAD_TIMEOUT,
+                )
+                parts.append(part)
+        quoted = " ".join(shlex.quote(part) for part in parts)
+        result = await _bounded_rpc(
+            "paper_ingest.files_concat",
+            lambda: sandbox.commands.run(
+                f"set -eu; cat {quoted} > {shlex.quote(target)}",
+                user="root", timeout=UPLOAD_TIMEOUT,
+            ),
+            sandbox=sandbox.sandbox_id, timeout=UPLOAD_TIMEOUT + 15,
+        )
+        if getattr(result, "exit_code", 1):
+            raise RuntimeError("Paper part concatenation failed")
+    finally:
+        if parts:
+            with suppress(Exception):
+                await sandbox.commands.run(
+                    "rm -f -- " + " ".join(shlex.quote(part) for part in parts),
+                    user="root", timeout=CLEANUP_TIMEOUT,
+                )
+
+
 class PaperIngest:
     """Upload an approved local paper tree once and return its NFS reference."""
 
@@ -206,13 +255,13 @@ class PaperIngest:
             raise ArtifactError("Paper path must not contain symbolic links")
         if not isinstance(paper_id, str) or not NAME.fullmatch(paper_id):
             raise ArtifactError("Paper ID must be a safe directory name")
-        files = list(tree_files(paper_dir))
+        files = list(tree_files(paper_dir, max_bytes=PAPER_MAX_BYTES, max_files=PAPER_MAX_FILES))
         if not files:
             raise ArtifactError("Paper directory is empty")
-        if len(files) > MAX_FILES:
+        if len(files) > PAPER_MAX_FILES:
             raise ArtifactError("Paper tree has too many files")
         total = sum(path.stat().st_size for path in files)
-        if total > MAX_BYTES:
+        if total > PAPER_MAX_BYTES:
             raise ArtifactError("Paper tree exceeds the transfer size limit")
         digest = nfs_tree_digest(paper_dir, files)
         relative = PurePosixPath(PROJECT) / PAPER_NAMESPACE / paper_id / digest
@@ -275,14 +324,7 @@ class PaperIngest:
                 for path, entry in zip(files, modes):
                     target = f"{parent}/{staging}/{entry[0]}"
                     try:
-                        with path.open("rb") as stream:
-                            await _bounded_rpc(
-                                "paper_ingest.files_write",
-                                lambda stream=stream, target=target: sandbox.files.write(
-                                    target, stream, user="root",
-                                ),
-                                sandbox=sandbox.sandbox_id, timeout=UPLOAD_TIMEOUT,
-                            )
+                        await _upload_file(sandbox, path, target)
                     except Exception as exc:
                         raise _failure(
                             "paper_ingest.files_write", "UploadFailed", retryable=True,

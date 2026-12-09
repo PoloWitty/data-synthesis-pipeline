@@ -22,19 +22,38 @@ import argparse
 import asyncio
 import json
 import os
+import shlex
 from datetime import UTC, datetime
 from pathlib import Path
 
-import e2b.template_async.build_api as build_api
 from e2b import AsyncTemplate
-from e2b.api.client.models import TemplateBuildRequestV3
 from e2b.template.logger import LogEntry
 
-from .backends.egress import RELAY_USER
+from .backends.egress import RELAY_DIR, RELAY_SCRIPT, RELAY_USER
 from .backends.model_pricing import DEFAULT_PRICES, managed_settings_for
+from .runtime import AGENT_CPUS, AGENT_MEMORY_MB, AGENT_STORAGE_MB
 from .runtime.env_file import load_env_file
 
-ANALYSIS_PACKAGES = "numpy pandas scipy matplotlib scikit-learn statsmodels"
+SCIENTIFIC_READER_PACKAGES = (
+    "pandas", "openpyxl", "xlrd", "odfpy", "pyarrow",
+    "netCDF4", "h5py", "xarray", "cftime",
+    "numpy", "scipy", "tifffile", "pyshp", "shapely", "geopandas",
+    "rdata", "pypdf",
+)
+CORE_ANALYSIS_PACKAGES = ("numpy", "pandas", "scipy", "matplotlib", "scikit-learn", "statsmodels")
+ANALYSIS_PACKAGES = " ".join(dict.fromkeys((*CORE_ANALYSIS_PACKAGES, *SCIENTIFIC_READER_PACKAGES)))
+SCIENTIFIC_READER_IMPORTS = (
+    "numpy", "pandas", "scipy", "matplotlib", "sklearn", "statsmodels",
+    "openpyxl", "xlrd", "odf", "pyarrow",
+    "netCDF4", "h5py", "xarray", "cftime",
+    "shapefile", "shapely", "geopandas", "tifffile",
+    "rdata", "pypdf",
+)
+PACKAGE_INSTALL_BATCHES = (
+    "numpy pandas scipy matplotlib scikit-learn statsmodels",
+    "openpyxl xlrd odfpy pyarrow netCDF4 h5py xarray cftime",
+    "tifffile pyshp shapely geopandas rdata pypdf",
+)
 DEFAULT_CLAUDE_DIR = Path(".local/claude-code")
 
 
@@ -42,19 +61,7 @@ def log(entry: LogEntry):
     print(f"[{entry.level}] {entry.message}", flush=True)
 
 
-def request_disk_size(mb):
-    """Send diskSizeMB even though the SDK's build model omits it."""
-    original = TemplateBuildRequestV3
-
-    def request(**kwargs):
-        body = original(**kwargs)
-        body.additional_properties = {"diskSizeMB": mb}
-        return body
-
-    build_api.TemplateBuildRequestV3 = request
-
-
-async def build(name, cpu, memory, disk_mb, claude_dir, *, base_template):
+async def build(name, cpu, memory, disk_mb, claude_dir, *, base_template, pool="pilot"):
     src = "node_modules/@anthropic-ai/claude-code"
     template = (
         AsyncTemplate(file_context_path=claude_dir)
@@ -80,11 +87,26 @@ async def build(name, cpu, memory, disk_mb, claude_dir, *, base_template):
             "chmod 644 /etc/claude-code/managed-settings.json",
             user="root",
         )
-        # Analysis stacks used by stage agents and verifier regressions. The
-        # stage sandbox has no public PyPI egress, so bake them in.
+        # Free builder disk space before installing the scientific Python stack.
         .run_cmd(
-            "python3 -m pip install --break-system-packages --no-cache-dir "
-            + ANALYSIS_PACKAGES,
+            "rm -rf /usr/share/locale /usr/share/doc /usr/share/man "
+            "/usr/local/lib/node_modules/npm /usr/local/lib/node_modules/yarn "
+            "/usr/local/lib/node_modules/corepack",
+            user="root",
+        )
+        # Analysis stacks used by stage agents and verifier regressions. The
+        # stage sandbox has no public PyPI egress, so bake them in. Install in
+        # batches with --no-compile and clean /tmp between batches to keep peak
+        # disk usage within the E2B builder rootfs.
+        .run_cmd(
+            "set -eu; "
+            + " && ".join(
+                f"python3 -m pip install --break-system-packages --no-cache-dir --no-compile {batch} "
+                "&& rm -rf /tmp/pip-* /root/.cache/pip"
+                for batch in PACKAGE_INSTALL_BATCHES
+            )
+            + " && python3 -c "
+            + shlex.quote("import " + ", ".join(SCIENTIFIC_READER_IMPORTS)),
             user="root",
         )
         # A non-root account without sudo. E2B's image configuration always
@@ -101,6 +123,12 @@ async def build(name, cpu, memory, disk_mb, claude_dir, *, base_template):
             f"useradd --system --user-group --no-create-home --shell /usr/sbin/nologin {RELAY_USER}",
             user="root",
         )
+        .run_cmd(
+            f"install -d -m 0755 {RELAY_DIR} && "
+            f"printf %s {shlex.quote(RELAY_SCRIPT.read_text())} > {RELAY_DIR}/relay.py && "
+            f"chmod 0644 {RELAY_DIR}/relay.py",
+            user="root",
+        )
         # Harbor's verifier writes /logs/verifier/reward.txt. The stage sandbox
         # has no Harbor runtime, so provide the directory for local regression
         # runs; ownership stays with the non-root stage user.
@@ -108,13 +136,8 @@ async def build(name, cpu, memory, disk_mb, claude_dir, *, base_template):
             "mkdir -p /logs/verifier /logs/artifacts && chown -R agent:agent /logs",
             user="root",
         )
-        # The base image ships only 2.9 GB of disk; reclaim non-essential
-        # documentation, package-manager caches and Python bytecode so the
-        # paper and stage workspaces have headroom.
+        # Keep the base image small before E2B provisions workspace storage.
         .run_cmd(
-            "rm -rf /usr/share/locale /usr/share/doc /usr/share/man "
-            "/usr/local/lib/node_modules/npm /usr/local/lib/node_modules/yarn "
-            "/usr/local/lib/node_modules/corepack && "
             "find /usr/local/lib/python3.11/site-packages -name __pycache__ "
             "-type d -prune -exec rm -rf {} + && "
             "find /usr/local/lib/python3.11/site-packages -name '*.pyc' -delete",
@@ -127,19 +150,22 @@ async def build(name, cpu, memory, disk_mb, claude_dir, *, base_template):
         )
     )
     info = await AsyncTemplate.build(
-        template, name, cpu_count=cpu, memory_mb=memory, on_build_logs=log,
+        template, name, cpu_count=cpu, memory_mb=memory, min_free_disk_mb=disk_mb,
+        api_headers={"X-E2B-Pool": pool}, on_build_logs=log,
     )
     print(f"template_id={info.template_id} alias={info.alias} build={info.build_id}")
     return info
 
 
 def cli():
-    load_env_file(Path.cwd() / ".env", override=True)
+    load_env_file(Path.cwd() / ".env", override=False)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--name", default="x5-claude-code")
-    parser.add_argument("--cpu", type=int, default=2)
-    parser.add_argument("--memory", type=int, default=2048)
-    parser.add_argument("--disk-mb", type=int, default=8192)
+    parser.add_argument("--cpu", type=int, default=AGENT_CPUS)
+    parser.add_argument("--memory", type=int, default=AGENT_MEMORY_MB)
+    parser.add_argument("--disk-mb", type=int, default=AGENT_STORAGE_MB,
+                        help="Minimum free disk space to request from E2B, in MiB")
+    parser.add_argument("--pool", choices=("pilot", "production"), default="pilot")
     parser.add_argument("--claude-dir", type=Path, default=DEFAULT_CLAUDE_DIR)
     parser.add_argument("--base-template", default=os.environ.get("X5_TEMPLATE_BASE"))
     args = parser.parse_args()
@@ -152,10 +178,9 @@ def cli():
         parser.error(f"Claude Code package not found under {args.claude_dir}")
     claude_dir = args.claude_dir.resolve()
     os.chdir(claude_dir)
-    request_disk_size(args.disk_mb)
     asyncio.run(build(
         args.name, args.cpu, args.memory, args.disk_mb, claude_dir,
-        base_template=args.base_template,
+        base_template=args.base_template, pool=args.pool,
     ))
 
 

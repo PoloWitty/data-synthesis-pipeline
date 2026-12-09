@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import mmap
 import json
 import os
 import re
@@ -9,10 +10,15 @@ import shutil
 import stat
 import tarfile
 import tomllib
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
+from tempfile import TemporaryFile
 
-MAX_BYTES = 128 * 1024 * 1024
+MAX_BYTES = 512 * 1024 * 1024
 MAX_FILES = 4096
+# Approved paper trees have a separate entry limit and stay on NFS in managed runs.
+PAPER_MAX_BYTES = 512 * 1024 * 1024
+PAPER_MAX_FILES = 8192
 MAX_JSON = 512 * 1024
 
 
@@ -62,6 +68,8 @@ def read_json(path):
             path.read_text(encoding="utf-8"), object_pairs_hook=unique,
             parse_constant=invalid_number,
         )
+    except ArtifactError:
+        raise
     except (ValueError, RecursionError) as exc:
         raise ArtifactError(f"Invalid JSON record: {path.name}") from exc
     if not isinstance(value, dict):
@@ -116,30 +124,33 @@ def _tree_entries(root, paper=None, remote_paper=None):
             yield path, name
 
 
-def _regular_entries(root, paper=None, remote_paper=None):
+def _regular_entries(root, paper=None, remote_paper=None, *,
+                     max_bytes=None, max_files=None):
+    max_bytes = MAX_BYTES if max_bytes is None else max_bytes
+    max_files = MAX_FILES if max_files is None else max_files
     total = 0
     for n, (path, name) in enumerate(_tree_entries(root, paper, remote_paper), start=1):
         mode = path.lstat().st_mode
         relative(name)
-        if n > MAX_FILES:
+        if n > max_files:
             raise ArtifactError("Too many artifact entries")
         if stat.S_ISDIR(mode):
             continue
         if not stat.S_ISREG(mode):
             raise ArtifactError("Only regular files and directories are allowed")
         total += path.stat().st_size
-        if total > MAX_BYTES:
+        if total > max_bytes:
             raise ArtifactError("Artifact tree exceeds size limit")
         yield path, name
 
 
-def tree_files(root):
+def tree_files(root, *, max_bytes=None, max_files=None):
     """Validate and enumerate a tree without dereferencing symlinks."""
-    for path, _ in _regular_entries(root):
+    for path, _ in _regular_entries(root, max_bytes=max_bytes, max_files=max_files):
         yield path
 
 
-def pack(root, *, paper=None, remote_paper=None):
+def _pack_to(root, data, *, paper, remote_paper):
     """Pack plain files; only an explicitly authorized paper link may be moved.
 
     ``paper`` expands a local, approved paper tree into the archive.  With
@@ -148,30 +159,52 @@ def pack(root, *, paper=None, remote_paper=None):
     """
     if paper is not None and remote_paper is not None:
         raise ArtifactError("A request cannot carry both a local and a remote paper")
+    with tarfile.open(fileobj=data, mode="w", dereference=True) as tar:
+        for path, name in _regular_entries(root, paper, remote_paper):
+            info = tar.gettarinfo(str(path), arcname=name)
+            # The request contains file bytes, never host hardlinks or symlinks.
+            if not info.isreg():
+                raise ArtifactError("Transfer contains a non-regular file")
+            with path.open("rb") as stream:
+                tar.addfile(info, stream)
+    if data.tell() > MAX_BYTES:
+        raise ArtifactError("Transfer exceeds size limit")
+
+
+def pack(root, *, paper=None, remote_paper=None):
     with io.BytesIO() as data:
-        with tarfile.open(fileobj=data, mode="w", dereference=True) as tar:
-            for path, name in _regular_entries(root, paper, remote_paper):
-                info = tar.gettarinfo(str(path), arcname=name)
-                # The request contains file bytes, never host hardlinks or symlinks.
-                if not info.isreg():
-                    raise ArtifactError("Transfer contains a non-regular file")
-                with path.open("rb") as stream:
-                    tar.addfile(info, stream)
-        if data.tell() > MAX_BYTES:
-            raise ArtifactError("Transfer exceeds size limit")
-        # Close the buffer even if tarfile still references it until GC runs.
+        _pack_to(root, data, paper=paper, remote_paper=remote_paper)
         return data.getvalue()
 
 
+@contextmanager
+def packed_archive(root, *, paper=None, remote_paper=None):
+    """A file-backed request buffer, released by the caller after upload."""
+    with TemporaryFile(dir=root.parent) as stream:
+        _pack_to(root, stream, paper=paper, remote_paper=remote_paper)
+        stream.flush()
+        with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
+            with memoryview(mapped) as payload:
+                yield payload
+
+
 def unpack(data, root, *, limit=MAX_BYTES, expanded_limit=MAX_BYTES):
-    """Copy only plain files; never call extract()/extractall() on sandbox data."""
     if len(data) > limit:
         raise ArtifactError("Transfer exceeds size limit")
+    with io.BytesIO(data) as stream:
+        unpack_archive(stream, root, limit=limit, expanded_limit=expanded_limit)
+
+
+def unpack_archive(stream, root, *, limit=MAX_BYTES, expanded_limit=MAX_BYTES):
+    """Copy only plain files; never call extract()/extractall() on sandbox data."""
+    if stream.seek(0, os.SEEK_END) > limit:
+        raise ArtifactError("Transfer exceeds size limit")
+    stream.seek(0)
     root.mkdir(mode=0o700)
     seen = set()
     total = 0
     try:
-        with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tar:
+        with tarfile.open(fileobj=stream, mode="r:*") as tar:
             for member in tar:
                 name = member.name.removeprefix("./")
                 if member.isdir() and name in {"", "."}:
@@ -200,12 +233,49 @@ def unpack(data, root, *, limit=MAX_BYTES, expanded_limit=MAX_BYTES):
 CORE_FILES = {"task.toml", "instruction.md"}
 REQUIRED_RELEASE = CORE_FILES | {"environment/Dockerfile", "tests/test.sh"}
 RESIDUE = re.compile(
-    r"(^|[-_.])(?:draft|scratch|trajectory|transcript|session|logs?|cache|"
+    r"(^|[-_.])(?:draft|scratch|trajectory|transcript|logs?|cache|"
     r"credentials?|secrets?|api[-_]?keys?|qualification|task-spec|scoring-plan|"
-    r"hack-audit|verification|outbox|inbox|solution|oracle)(?=$|[-_.])",
+    r"hack-audit|verification|outbox|inbox)(?=$|[-_.])",
+    re.IGNORECASE,
+)
+DATA_RESIDUE = re.compile(
+    r"(^|[-_.])(?:draft|scratch|trajectory|transcript|cache|"
+    r"credentials?|secrets?|api[-_]?keys?|qualification|task-spec|scoring-plan|"
+    r"hack-audit|verification|outbox|inbox)(?=$|[-_.])",
+    re.IGNORECASE,
+)
+SESSION_RESIDUE = re.compile(r"^sessions?(?:\.[^/]+)?$", re.IGNORECASE)
+SOLVER_RESIDUE = re.compile(
+    r"(^|[-_.])(?:solution|oracle)(?=$|[-_.])",
     re.IGNORECASE,
 )
 DEV_SUFFIXES = {".log", ".pid", ".pyc", ".pyo", ".pem", ".key", ".swp", ".bak"}
+
+
+def residue_reason(rel):
+    """Return a concise explanation if ``rel`` looks like dev/runtime residue."""
+    if rel.suffix.lower() in DEV_SUFFIXES:
+        return f"disallowed suffix {rel.suffix.lower()!r}"
+    in_env_data = len(rel.parts) >= 3 and rel.parts[0] == "environment" and rel.parts[1] == "data"
+    pattern = DATA_RESIDUE if in_env_data else RESIDUE
+    for part in rel.parts:
+        if part.startswith("."):
+            return f"hidden path component {part!r}"
+        match = pattern.search(part)
+        if match:
+            token = match.group(0).strip("-_.")
+            return f"disallowed residue token {token!r} in {part!r}"
+        if SESSION_RESIDUE.fullmatch(part):
+            return f"disallowed session residue {part!r}"
+        if rel.parts[0] != "tests":
+            solver_match = SOLVER_RESIDUE.search(part)
+            if solver_match:
+                token = solver_match.group(0).strip("-_.")
+                return f"disallowed solver-side token {token!r} in {part!r}"
+    return None
+
+
+_residue_reason = residue_reason
 ATIF_SCHEMA = re.compile(rb'"schema_version"[ \t\r\n]*:[ \t\r\n]*"ATIF-v[0-9]+(?:\.[0-9]+)*"')
 NATIVE_TRACE_FIELDS = (
     re.compile(rb'"sessionId"[ \t]*:[ \t]*"[^"\r\n]'),
@@ -316,10 +386,9 @@ def manifest_files(files, available):
                 f"{MANIFEST}.files[{index}] must be under environment/ or tests/, "
                 "or name task.toml or instruction.md"
             )
-        if any(p.startswith(".") or RESIDUE.search(p) for p in rel.parts) or (
-            rel.suffix.lower() in DEV_SUFFIXES
-        ):
-            fail(f"{MANIFEST}.files[{index}] selects development or production residue")
+        reason = _residue_reason(rel)
+        if reason:
+            fail(f"{MANIFEST}.files[{index}] selects development or production residue: {value!r} ({reason})")
         selected.add(value)
     if not REQUIRED_RELEASE <= selected:
         errors.append(
@@ -332,25 +401,99 @@ def manifest_files(files, available):
     return selected
 
 
-def clean_release(outbox, dest):
+def clean_release(outbox, dest, *, dockerfile_bytes=None, reconciled_dir=None):
     task = outbox / "task"
     available = {path.relative_to(task).as_posix(): path for path in tree_files(task)}
-    selected = manifest_files(
-        read_json(outbox / MANIFEST).get("files"), available,
-    )
+    raw_files = read_json(outbox / MANIFEST).get("files")
+
+    # When reconciled_dir or dockerfile_bytes are provided by the controller,
+    # validate user manifest syntax first while permitting omission of
+    # controller-managed instruction.md, environment/data/, or environment/Dockerfile.
+    if not isinstance(raw_files, list):
+        raise ArtifactError(f"{MANIFEST}.files must be an array of relative path strings")
+    files = list(raw_files)
+
+    injected_files = {}
+    if reconciled_dir is not None:
+        final_inst = required_file(reconciled_dir / "instruction.md")
+        if "instruction.md" in available:
+            if available["instruction.md"].read_bytes() != final_inst.read_bytes():
+                raise ArtifactError(
+                    "Do not modify V2's finalized instruction.md in verifier-authoring; "
+                    "return verdict revise if the statement needs changes"
+                )
+        else:
+            injected_files["instruction.md"] = (final_inst.read_bytes(), 0o644)
+            if "instruction.md" not in files:
+                files.append("instruction.md")
+        reconciled_data = reconciled_dir / "data"
+        if reconciled_data.exists():
+            expected_data = {
+                f"environment/data/{path.relative_to(reconciled_data).as_posix()}": path
+                for path in tree_files(reconciled_data)
+            }
+            actual_data = {
+                name: path for name, path in available.items()
+                if name.startswith("environment/data/")
+            }
+            if actual_data:
+                if set(actual_data) != set(expected_data):
+                    raise ArtifactError(
+                        "Do not add, remove, or rename V2's finalized environment/data/ files in verifier-authoring; "
+                        "return verdict revise if inputs need changes"
+                    )
+                for name, expected_path in expected_data.items():
+                    if actual_data[name].read_bytes() != expected_path.read_bytes():
+                        raise ArtifactError(
+                            f"Do not modify V2's finalized {name} in verifier-authoring; "
+                            "return verdict revise if inputs need changes"
+                        )
+                    if name not in files:
+                        files.append(name)
+            else:
+                for name, expected_path in expected_data.items():
+                    mode = 0o755 if expected_path.stat().st_mode & 0o111 else 0o644
+                    injected_files[name] = (expected_path.read_bytes(), mode)
+                    if name not in files:
+                        files.append(name)
+        elif any(name.startswith("environment/data/") for name in available):
+            raise ArtifactError(
+                "Do not add environment/data/ files in verifier-authoring when V2 finalized no data/; "
+                "return verdict revise if inputs need changes"
+            )
+
+    if dockerfile_bytes is not None:
+        if not dockerfile_bytes:
+            raise ArtifactError("Empty required Harbor file: environment/Dockerfile")
+        injected_files["environment/Dockerfile"] = (dockerfile_bytes, 0o644)
+        if "environment/Dockerfile" not in files:
+            files.append("environment/Dockerfile")
+
+    effective_available = {**available, **{name: task / name for name in injected_files}}
+    selected = manifest_files(files, effective_available)
+
     for name in REQUIRED_RELEASE:
-        if not available[name].stat().st_size:
+        if name in injected_files:
+            if not injected_files[name][0]:
+                raise ArtifactError(f"Empty required Harbor file: {name}")
+        elif not available[name].stat().st_size:
             raise ArtifactError(f"Empty required Harbor file: {name}")
-    selected_paths = [available[name] for name in sorted(selected)]
-    check_credentials(selected_paths)
-    check_transcripts(selected_paths)
+
+    disk_paths = [available[name] for name in sorted(selected) if name not in injected_files]
+    check_credentials(disk_paths)
+    check_transcripts(disk_paths)
 
     dest.mkdir(mode=0o700)
     for name in sorted(selected):
         dst = dest / name
         dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(available[name], dst)
-        dst.chmod(0o755 if name.endswith(".sh") or available[name].stat().st_mode & 0o111 else 0o644)
+        if name in injected_files:
+            payload, mode = injected_files[name]
+            dst.write_bytes(payload)
+            dst.chmod(mode)
+        else:
+            shutil.copyfile(available[name], dst)
+            dst.chmod(0o755 if name.endswith(".sh") or available[name].stat().st_mode & 0o111 else 0o644)
 
     try:
         with (dest / "task.toml").open("rb") as stream:
@@ -399,9 +542,9 @@ def clean_release(outbox, dest):
         raise ArtifactError("Invalid task.toml") from exc
 
 
-def release_digest(root):
+def release_digest(root, *, max_bytes=None, max_files=None):
     tree = hashlib.sha256()
-    for path in tree_files(root):
+    for path in tree_files(root, max_bytes=max_bytes, max_files=max_files):
         with path.open("rb") as content:
             file_hash = hashlib.file_digest(content, "sha256").hexdigest()
         record = [path.relative_to(root).as_posix(), path.stat().st_mode & 0o777, file_hash]

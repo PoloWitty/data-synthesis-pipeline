@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import os
 import posixpath
 import re
 import shlex
@@ -23,7 +24,115 @@ from .artifacts import ArtifactError
 MAX_DOCKERFILE_BYTES = 512 * 1024
 MAX_CONTEXT_FILES = 8192
 MAX_CONTEXT_BYTES = 512 * 1024 * 1024
+MAX_EXTRA_PACKAGES = 32
+REQUIRED_BASE_IMAGE = os.environ.get("X5_DOCKER_BASE_IMAGE", "ubuntu:22.04")
+INTERNAL_PYPI_INDEX = os.environ.get("X5_PYPI_INDEX_URL", "")
+INTERNAL_PYPI_HOST = os.environ.get("X5_PYPI_TRUSTED_HOST", "")
+E2B_MIRROR_CA = os.environ.get("X5_MIRROR_CA_SOURCE", "")
+ROLLOUT_CANARY_CA = os.environ.get("X5_MIRROR_CA_TARGET", "")
+BASE_SCIENTIFIC_STACK = (
+    "numpy==2.1.3",
+    "pandas==2.2.3",
+    "scipy==1.14.1",
+    "statsmodels==0.14.4",
+    "scikit-learn",
+    "openpyxl",
+    "matplotlib",
+)
+BASE_SCIENTIFIC_PACKAGES = frozenset({
+    "numpy", "pandas", "scipy", "statsmodels", "scikit-learn", "openpyxl", "matplotlib",
+})
+_PIP_SPEC = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+    r"(?:\[[A-Za-z0-9,._-]{1,64}\])?"
+    r"(?:(?:==|>=|<=|~=|!=|>|<)[A-Za-z0-9._+-]{1,48}"
+    r"(?:,(?:==|>=|<=|~=|!=|>|<)[A-Za-z0-9._+-]{1,48})*)?$"
+)
+_APT_PKG = re.compile(r"^[a-z0-9][a-z0-9.+-]{0,63}$")
 _VARIABLE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+_PIP_INSTALL = re.compile(r"(?<![\w./-])(?:pip3?|python3?\s+-m\s+pip)\s+install\b")
+
+
+def validate_extra_packages(items, kind):
+    """Validate and deduplicate optional pip or apt package specifications."""
+    if items is None:
+        return ()
+    if not isinstance(items, list):
+        raise ArtifactError(f"extra_{kind}_packages must be an array of strings")
+    if len(items) > MAX_EXTRA_PACKAGES:
+        raise ArtifactError(f"extra_{kind}_packages must contain at most {MAX_EXTRA_PACKAGES} entries")
+    pattern = _PIP_SPEC if kind == "pip" else _APT_PKG
+    limit = 128 if kind == "pip" else 64
+    result, seen = [], set()
+    for index, raw in enumerate(items):
+        if not isinstance(raw, str) or not raw.strip() or len(raw) > limit or raw != raw.strip():
+            raise ArtifactError(f"Invalid package spec in extra_{kind}_packages[{index}]")
+        if not pattern.fullmatch(raw):
+            raise ArtifactError(f"Disallowed package spec in extra_{kind}_packages[{index}]: {raw!r}")
+        if kind == "pip" and raw.lower() in BASE_SCIENTIFIC_PACKAGES:
+            continue
+        key = raw.lower() if kind == "pip" else raw
+        if key not in seen:
+            seen.add(key)
+            result.append(raw)
+    return tuple(result)
+
+
+def render_dockerfile(*, has_data=True, extra_pip_packages=(), extra_apt_packages=()):
+    """Deterministically render the canonical Harbor Ubuntu 22.04 environment Dockerfile."""
+    pip_pkgs = validate_extra_packages(list(extra_pip_packages) if extra_pip_packages is not None else None, "pip")
+    apt_pkgs = validate_extra_packages(list(extra_apt_packages) if extra_apt_packages is not None else None, "apt")
+    def _pip_block(packages):
+        block = ["", "RUN pip install --no-cache-dir \\"]
+        if INTERNAL_PYPI_INDEX:
+            block.append(f"    -i {INTERNAL_PYPI_INDEX} \\")
+        if INTERNAL_PYPI_HOST:
+            block.append(f"    --trusted-host {INTERNAL_PYPI_HOST} \\")
+        block.append(f"    {packages}")
+        return block
+
+    lines = [
+        f"FROM {REQUIRED_BASE_IMAGE}",
+        "",
+        "RUN if ! command -v python3 >/dev/null 2>&1 || ! python3 -m pip --version >/dev/null 2>&1; then \\",
+        "      apt-get update && apt-get install -y --no-install-recommends python3 python3-pip \\",
+        "      && rm -rf /var/lib/apt/lists/*; \\",
+        "    fi \\",
+        '    && (command -v python >/dev/null 2>&1 || ln -sf "$(command -v python3)" /usr/local/bin/python)',
+        *_pip_block(" ".join(BASE_SCIENTIFIC_STACK)),
+    ]
+    if apt_pkgs:
+        lines.extend([
+            "",
+            "RUN apt-get update && apt-get install -y --no-install-recommends \\",
+            f"    {' '.join(shlex.quote(pkg) for pkg in apt_pkgs)} \\",
+            "    && rm -rf /var/lib/apt/lists/*",
+        ])
+    if pip_pkgs:
+        lines.extend(_pip_block(" ".join(shlex.quote(pkg) for pkg in pip_pkgs)))
+    if E2B_MIRROR_CA and ROLLOUT_CANARY_CA:
+        lines.extend([
+            "",
+            f"RUN if [ -f {E2B_MIRROR_CA} ] && [ ! -f {ROLLOUT_CANARY_CA} ]; then \\",
+            f"      install -m 0644 {E2B_MIRROR_CA} {ROLLOUT_CANARY_CA}; \\",
+            "    fi",
+        ])
+    lines.extend([
+        "",
+        "RUN id -u agent >/dev/null 2>&1 || useradd --create-home --shell /bin/bash agent",
+        "",
+        "WORKDIR /app",
+    ])
+    if has_data:
+        lines.append("COPY data/ /app/data/")
+    lines.extend([
+        "RUN mkdir -p /app && chown -R agent:agent /app /home/agent && ([ ! -d /app/data ] || chmod -R a+rX /app/data)",
+        "",
+        "USER agent",
+        "WORKDIR /app",
+        "",
+    ])
+    return "\n".join(lines)
 
 
 def finding(rule, issue, evidence, action):
@@ -69,6 +178,18 @@ def _expand(value, variables):
         return variables.get(match.group(1) or match.group(2), match.group(0))
 
     return _VARIABLE.sub(replace, value)
+
+
+def _from_image(value, variables):
+    try:
+        tokens = shlex.split(value)
+    except ValueError:
+        tokens = value.split()
+    for token in tokens:
+        if token.startswith("--"):
+            continue
+        return _expand(token, variables)
+    return ""
 
 
 def _env_pairs(value):
@@ -232,6 +353,11 @@ def read_template(candidate):
     env, args = {}, {}
     copies, findings = [], []
     from_count = 0
+    final_user = "root"
+    has_ca_bridge = False
+    has_idempotent_agent = False
+    has_agent_chown = False
+    has_data_chmod = False
 
     def reject(rule, issue, line, action):
         findings.append(finding(
@@ -252,6 +378,15 @@ def read_template(candidate):
                     f"environment/Dockerfile line {line}",
                     "Use the single-stage environment/Dockerfile template.",
                 ))
+            else:
+                image = _from_image(value, variables)
+                if image != REQUIRED_BASE_IMAGE:
+                    reject(
+                        "invalid-task-files",
+                        f"Dockerfile FROM must use {REQUIRED_BASE_IMAGE} (got {image!r}).",
+                        line,
+                        f"Use inbox/harbor-Dockerfile with FROM {REQUIRED_BASE_IMAGE}.",
+                    )
         elif instruction == "WORKDIR":
             try:
                 tokens = shlex.split(value)
@@ -268,6 +403,49 @@ def read_template(candidate):
         elif instruction == "ENV":
             for key, item in _env_pairs(value).items():
                 env[key] = _expand(item, variables)
+        elif instruction == "USER":
+            final_user = _expand(value, variables).strip() or "root"
+        elif instruction == "RUN":
+            expanded_run = _expand(value, variables)
+            if _PIP_INSTALL.search(expanded_run) and INTERNAL_PYPI_INDEX:
+                index_ok = (
+                    INTERNAL_PYPI_INDEX in expanded_run
+                    or INTERNAL_PYPI_INDEX in env.get("PIP_INDEX_URL", "")
+                )
+                trusted_ok = (not INTERNAL_PYPI_HOST) or bool(
+                    re.search(
+                        r"--trusted-host(?:=|\s+)" + re.escape(INTERNAL_PYPI_HOST) + r"\b",
+                        expanded_run,
+                    )
+                    or INTERNAL_PYPI_HOST in env.get("PIP_TRUSTED_HOST", "").split()
+                )
+                if not (index_ok and trusted_ok):
+                    reject(
+                        "invalid-task-files",
+                        "Dockerfile pip install must use the configured PyPI mirror.",
+                        line,
+                        f"Pass -i {INTERNAL_PYPI_INDEX} --trusted-host {INTERNAL_PYPI_HOST} to pip install.",
+                    )
+            if E2B_MIRROR_CA and ROLLOUT_CANARY_CA and E2B_MIRROR_CA in expanded_run and ROLLOUT_CANARY_CA in expanded_run:
+                has_ca_bridge = True
+            if (
+                re.search(r"\b(?:useradd|adduser)\b[^\n]*\bagent\b", expanded_run)
+                and ("id -u agent" in expanded_run or "getent passwd agent" in expanded_run)
+            ):
+                has_idempotent_agent = True
+            if (
+                re.search(r"\bchown\b", expanded_run)
+                and "agent" in expanded_run
+                and "/app" in expanded_run
+                and "/home/agent" in expanded_run
+            ):
+                has_agent_chown = True
+            if (
+                re.search(r"\bchmod\b", expanded_run)
+                and ("a+rX" in expanded_run or "a+r" in expanded_run)
+                and "/app/data" in expanded_run
+            ):
+                has_data_chmod = True
         elif instruction in {"COPY", "ADD"}:
             raw = value
             unsupported_from = False
@@ -382,6 +560,51 @@ def read_template(candidate):
                 for match in matches:
                     relative = match.relative_to(context).as_posix()
                     copies.append(Copy(relative, destination, line, destination_is_dir))
+    if from_count == 0:
+        findings.append(finding(
+            "invalid-task-files",
+            "Dockerfile is missing a FROM instruction.",
+            "environment/Dockerfile line 1",
+            f"Use inbox/harbor-Dockerfile with FROM {REQUIRED_BASE_IMAGE}.",
+        ))
+    if E2B_MIRROR_CA and ROLLOUT_CANARY_CA and not has_ca_bridge:
+        findings.append(finding(
+            "invalid-task-files",
+            f"Dockerfile must copy the mirror CA certificate to {ROLLOUT_CANARY_CA}.",
+            "environment/Dockerfile",
+            f"Add the idempotent {E2B_MIRROR_CA} -> {ROLLOUT_CANARY_CA} install step from inbox/harbor-Dockerfile.",
+        ))
+    if not has_idempotent_agent:
+        findings.append(finding(
+            "invalid-task-files",
+            "Dockerfile must create the non-root 'agent' user idempotently.",
+            "environment/Dockerfile",
+            "Add: RUN id -u agent >/dev/null 2>&1 || useradd --create-home --shell /bin/bash agent",
+        ))
+    if not has_agent_chown:
+        findings.append(finding(
+            "invalid-task-files",
+            "Dockerfile must set agent ownership on /app and /home/agent.",
+            "environment/Dockerfile",
+            "Add: RUN mkdir -p /app && chown -R agent:agent /app /home/agent && ([ ! -d /app/data ] || chmod -R a+rX /app/data)",
+        ))
+    elif any(
+        copy.destination == "/app/data" or copy.destination.startswith("/app/data/")
+        for copy in copies
+    ) and not has_data_chmod:
+        findings.append(finding(
+            "invalid-task-files",
+            "Dockerfile must ensure /app/data is readable by agent (chmod -R a+rX /app/data).",
+            "environment/Dockerfile",
+            "Add chmod -R a+rX /app/data before switching to USER agent.",
+        ))
+    if final_user != "agent":
+        findings.append(finding(
+            "invalid-task-files",
+            "The final Dockerfile USER must be the non-root 'agent' account.",
+            "environment/Dockerfile",
+            "End environment/Dockerfile with USER agent and WORKDIR /app.",
+        ))
     return Template(workdir, tuple(env.items()), tuple(copies), tuple(findings))
 
 

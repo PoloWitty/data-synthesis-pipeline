@@ -11,18 +11,18 @@ import unittest
 from pathlib import Path
 
 from pipeline_runner.packaging.artifacts import (
-    ArtifactError, CORE_FILES, REQUIRED_RELEASE, clean_release, write_json,
+    ArtifactError, CORE_FILES, REQUIRED_RELEASE, clean_release, read_json, write_json,
+)
+from pipeline_runner.packaging.build_templates import (
+    render_dockerfile, validate_build_context, validate_extra_packages,
 )
 from pipeline_runner.packaging.lint import _diagnostics, harbor_lint
 
 PACKAGING = Path(__file__).resolve().parents[1] / "packaging"
 TEMPLATE = PACKAGING / "harbor-task.toml"
 
-DOCKERFILE = (
-    "FROM python:3.12-slim\n"
-    "RUN useradd --create-home --shell /bin/bash agent\n"
-    "WORKDIR /app\n"
-    "USER agent\n"
+DOCKERFILE = (PACKAGING / "harbor-Dockerfile").read_text(encoding="utf-8").replace(
+    "COPY data/ /app/data/\n", "",
 )
 TEST_SH = (
     "#!/bin/sh\n"
@@ -169,12 +169,67 @@ class ReleaseManifestContractTest(unittest.TestCase):
             r"release-files\.json\.files\[4\] must be under environment/ or tests/",
         )
 
-    def test_residue_reports_its_index(self):
+    def test_residue_reports_its_index_path_and_reason(self):
         (self.outbox / "task/tests/scratch.log").write_text("harmless\n", encoding="utf-8")
-        self.assert_rejected(
+        text = self.assert_rejected(
             self.files + ["tests/scratch.log"],
             r"release-files\.json\.files\[4\] selects development or production residue",
         )
+        self.assertIn("tests/scratch.log", text)
+        self.assertIn("scratch", text)
+
+    def test_scientific_session_data_and_verifier_oracle_are_allowed(self):
+        (self.outbox / "task/environment/data").mkdir(parents=True)
+        (self.outbox / "task/environment/data/session_attendance.csv").write_text("p,s1\na,1\n", encoding="utf-8")
+        (self.outbox / "task/environment/data/sample_log.csv").write_text("t,v\n0,1.2\n", encoding="utf-8")
+        (self.outbox / "task/environment/data/rga_log.csv").write_text("m,i\n18,0.4\n", encoding="utf-8")
+        (self.outbox / "task/tests/reference").mkdir(parents=True)
+        (self.outbox / "task/tests/reference/oracle.json").write_text('{"x": 1}\n', encoding="utf-8")
+        files = self.files + [
+            "environment/data/session_attendance.csv",
+            "environment/data/sample_log.csv",
+            "environment/data/rga_log.csv",
+            "tests/reference/oracle.json",
+        ]
+        release(self.outbox, files)
+        candidate = self.outbox / "candidate"
+        clean_release(self.outbox, candidate)
+        self.assertTrue((candidate / "environment/data/session_attendance.csv").is_file())
+        self.assertTrue((candidate / "environment/data/sample_log.csv").is_file())
+        self.assertTrue((candidate / "environment/data/rga_log.csv").is_file())
+        self.assertTrue((candidate / "tests/reference/oracle.json").is_file())
+
+    def test_dot_log_suffix_and_non_data_log_files_stay_rejected(self):
+        (self.outbox / "task/environment/data").mkdir(parents=True)
+        (self.outbox / "task/environment/data/run.log").write_text("line\n", encoding="utf-8")
+        self.assert_rejected(
+            self.files + ["environment/data/run.log"],
+            r"release-files\.json\.files\[4\] selects development or production residue",
+        )
+        (self.outbox / "task/tests/run_log.txt").write_text("line\n", encoding="utf-8")
+        self.assert_rejected(
+            self.files + ["tests/run_log.txt"],
+            r"release-files\.json\.files\[4\] selects development or production residue",
+        )
+
+    def test_read_json_missing_file_preserves_missing_regular_file_error(self):
+        with self.assertRaisesRegex(ArtifactError, "Missing regular file: missing.json"):
+            read_json(self.outbox / "missing.json")
+
+    def test_solver_side_oracle_and_exact_session_residue_stay_rejected(self):
+        (self.outbox / "task/environment/oracle.json").write_text('{"x": 1}\n', encoding="utf-8")
+        text = self.assert_rejected(
+            self.files + ["environment/oracle.json"],
+            r"release-files\.json\.files\[4\] selects development or production residue",
+        )
+        self.assertIn("environment/oracle.json", text)
+        (self.outbox / "task/tests/sessions").mkdir(parents=True)
+        (self.outbox / "task/tests/sessions/run.json").write_text("{}\n", encoding="utf-8")
+        text = self.assert_rejected(
+            self.files + ["tests/sessions/run.json"],
+            r"release-files\.json\.files\[4\] selects development or production residue",
+        )
+        self.assertIn("tests/sessions/run.json", text)
 
     def test_renamed_native_transcript_is_rejected_without_echoing_content(self):
         (self.outbox / "task/environment/data.jsonl").write_text(json.dumps({
@@ -337,3 +392,62 @@ class LiveHarborLintTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(secret, message)
             self.assertNotIn("Traceback", message)
             self.assertNotIn(sys.executable, message)
+
+
+class DeterministicDockerfileAndCleanReleaseTest(unittest.TestCase):
+    def test_render_dockerfile_passes_static_gate_with_and_without_data_and_packages(self):
+        for has_data in (False, True):
+            with self.subTest(has_data=has_data), tempfile.TemporaryDirectory() as td:
+                task = Path(td) / "task"
+                (task / "environment").mkdir(parents=True)
+                if has_data:
+                    (task / "environment/data").mkdir()
+                    (task / "environment/data/sample.csv").write_text("x\n1\n", encoding="utf-8")
+                rendered = render_dockerfile(
+                    has_data=has_data,
+                    extra_pip_packages=["numpy", "biopython==1.84", "pyyaml>=6.0"],
+                    extra_apt_packages=["gfortran"],
+                )
+                self.assertEqual("COPY data/ /app/data/" in rendered, has_data)
+                self.assertIn("gfortran", rendered)
+                self.assertIn("biopython==1.84", rendered)
+                self.assertIn("pyyaml>=6.0", rendered)
+                # Bare "numpy" is deduplicated since it is already in the base stack layer.
+                self.assertNotIn("biopython==1.84 numpy", rendered)
+                (task / "environment/Dockerfile").write_text(rendered, encoding="utf-8")
+                validate_build_context(task)
+
+    def test_validate_extra_packages_rejects_shell_injection_and_urls(self):
+        for bad in ("pkg; rm -rf /", "https://evil.example/pkg.whl", "-e .", "pkg\nRUN id"):
+            with self.subTest(bad=bad), self.assertRaises(ArtifactError):
+                validate_extra_packages([bad], "pip")
+        with self.assertRaises(ArtifactError):
+            validate_extra_packages(["Bad_Upper_Apt"], "apt")
+
+    def test_clean_release_injects_dockerfile_and_guards_reconciled_statement_and_data(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            outbox = root / "outbox"
+            task = outbox / "task"
+            (task / "tests").mkdir(parents=True)
+            shutil.copyfile(TEMPLATE, task / "task.toml")
+            (task / "tests/test.sh").write_text(TEST_SH, encoding="utf-8")
+            # Agent omits instruction.md, environment/data/, and environment/Dockerfile.
+            release(outbox, ["task.toml", "tests/test.sh"])
+
+            reconciled = root / "reconciled"
+            (reconciled / "data").mkdir(parents=True)
+            (reconciled / "instruction.md").write_text("Finalized statement.\n", encoding="utf-8")
+            (reconciled / "data/input.csv").write_text("a\n1\n", encoding="utf-8")
+            rendered_df = render_dockerfile(has_data=True).encode("utf-8")
+
+            candidate = root / "candidate"
+            clean_release(outbox, candidate, dockerfile_bytes=rendered_df, reconciled_dir=reconciled)
+            self.assertEqual((candidate / "instruction.md").read_text(encoding="utf-8"), "Finalized statement.\n")
+            self.assertEqual((candidate / "environment/data/input.csv").read_text(encoding="utf-8"), "a\n1\n")
+            self.assertEqual((candidate / "environment/Dockerfile").read_bytes(), rendered_df)
+
+            # Modifying finalized instruction.md in V3 is rejected.
+            (task / "instruction.md").write_text("Tampered statement.\n", encoding="utf-8")
+            with self.assertRaisesRegex(ArtifactError, "Do not modify V2's finalized instruction.md"):
+                clean_release(outbox, root / "candidate-bad", dockerfile_bytes=rendered_df, reconciled_dir=reconciled)

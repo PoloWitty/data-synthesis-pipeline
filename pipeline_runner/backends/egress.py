@@ -1,6 +1,7 @@
 """Model-only network setup for E2B execution sandboxes."""
 
 import asyncio
+import hashlib
 import ipaddress
 import json
 import re
@@ -18,6 +19,7 @@ RELAY_USER = "x5-model-relay"
 RELAY_PORT = 17878
 RELAY_URL = f"http://127.0.0.1:{RELAY_PORT}"
 RELAY_DIR = "/opt/x5-model-egress"
+RELAY_SCRIPT = Path(__file__).with_name("model_relay.py")
 _HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
 
@@ -28,8 +30,8 @@ class ModelEndpoint:
     prefix: str
 
     @classmethod
-    def parse(cls, url):
-        error = "Set ANTHROPIC_BASE_URL to a single HTTPS model API base URL without credentials, query or fragment"
+    def parse(cls, url, *, variable="ANTHROPIC_BASE_URL"):
+        error = f"Set {variable} to a single HTTPS model API base URL without credentials, query or fragment"
         try:
             if any(ord(char) <= 32 or ord(char) >= 127 or char in "\\?#" for char in url):
                 raise ValueError
@@ -71,9 +73,9 @@ class ModelEndpoint:
 async def install_model_egress(env, endpoint, addresses, *, control_port, nfs_server=None):
     """Install the guest ACL and start the fixed-target relay before running agent code.
 
-    ``nfs_server`` is set only for the build VM when an approved paper is
-    mounted from NFS.  It allows TCP to that one NFS server; audit and ordinary
-    runs keep the model-only policy.
+    ``nfs_server`` allows root-only mount setup and existing kernel connections
+    to that one NFS server for approved papers or handoffs. Audit keeps the
+    model-only policy.
     """
     def failure(operation, cause, *, retryable, component="e2b"):
         return InfrastructureFailure(
@@ -104,16 +106,19 @@ async def install_model_egress(env, endpoint, addresses, *, control_port, nfs_se
         "host": endpoint.host, "port": endpoint.port, "prefix": endpoint.prefix,
         "addresses": addresses, "listen_port": RELAY_PORT, "user": RELAY_USER,
     })
+    relay = RELAY_SCRIPT.read_bytes()
+    digest = hashlib.sha256(relay).hexdigest()
     prepare = await env.exec(
         f"set -eu; command -v nft >/dev/null; getent passwd {RELAY_USER} >/dev/null; "
-        f"install -d -m 0755 -o root -g root {RELAY_DIR}",
+        f"install -d -m 0755 -o root -g root {RELAY_DIR}; "
+        f"if test -f {RELAY_DIR}/relay.py && test ! -L {RELAY_DIR}/relay.py && "
+        f"printf '%s\\n' '{digest}  {RELAY_DIR}/relay.py' | sha256sum --status -c -; then printf ready; fi",
         user="root", timeout_sec=15,
     )
     if prepare.return_code:
         raise failure("egress.prepare", "EgressTemplateMisconfigured", retryable=False)
-    await env.write_file(
-        f"{RELAY_DIR}/relay.py", Path(__file__).with_name("model_relay.py").read_bytes(), user="root",
-    )
+    if prepare.stdout != "ready":
+        await env.write_file(f"{RELAY_DIR}/relay.py", relay, user="root")
     # The VM network permits only the pinned addresses. The guest firewall also
     # restricts the destination port and which UID may connect; the agent may
     # only call the local HTTP relay. One inet chain covers IPv4 and IPv6.

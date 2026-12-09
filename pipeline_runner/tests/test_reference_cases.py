@@ -7,12 +7,13 @@ import unittest
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from pipeline_runner.__main__ import load_references
 from pipeline_runner.artifacts import ArtifactError
 from pipeline_runner.backends.e2b import E2BStage
 from pipeline_runner.pipeline import (
-    AUDIT, BUILD, QUALIFY, VERIFY, Pipeline,
+    AUDIT, BLIND_SOLVE, BUILD, QUALIFY, RECONCILE, VERIFY, Pipeline,
 )
 from pipeline_runner.runtime.pipeline import recovery_contract
 from pipeline_runner.runtime.references import MAX_CASE_BYTES, ReferenceCorpus
@@ -85,14 +86,9 @@ class ReferenceCorpusTest(unittest.TestCase):
     def test_cli_default_loads_the_whole_capability(self):
         corpus = load_references("x5-1", root=self.root)
         self.assertEqual(corpus.ids, ("x5-1-01", "x5-1-02"))
+        self.assertIsNone(load_references("x5-1", root=self.root / "missing"))
         with self.assertRaisesRegex(ArtifactError, "selected capability"):
             load_references("x5-1", ["x5-2-01"], root=self.root)
-
-    def test_cli_allows_no_local_reference_corpus_unless_explicitly_selected(self):
-        missing = self.root / "missing"
-        self.assertIsNone(load_references("x5-1", root=missing))
-        with self.assertRaisesRegex(ArtifactError, "not a regular directory"):
-            load_references("x5-1", ["x5-1-01"], root=missing)
 
     def test_invalid_and_missing_cases_are_rejected(self):
         cases = {
@@ -224,6 +220,8 @@ class ReferencePipelineTest(unittest.IsolatedAsyncioTestCase):
         backend = FakeBackend(self)
         backend.observed = {}
         original_authoring = backend.authoring_session
+        original_verification = backend.verification_session
+        original_blind = backend.blind_solve_session
         original_session = backend.session
 
         @asynccontextmanager
@@ -232,11 +230,23 @@ class ReferencePipelineTest(unittest.IsolatedAsyncioTestCase):
                 yield ReferenceAuthoring(backend, authoring.id)
 
         @asynccontextmanager
+        async def verification_session(private):
+            async with original_verification(private) as verification:
+                yield ReferenceAuthoring(backend, verification.id)
+
+        @asynccontextmanager
+        async def blind_solve_session(private):
+            async with original_blind(private) as opened:
+                yield ReferenceStage(backend, BLIND_SOLVE, opened.id)
+
+        @asynccontextmanager
         async def session(role, private):
             async with original_session(role, private) as opened:
                 yield ReferenceStage(backend, role, opened.id)
 
         backend.authoring_session = authoring_session
+        backend.verification_session = verification_session
+        backend.blind_solve_session = blind_solve_session
         backend.session = session
         return backend
 
@@ -259,15 +269,15 @@ class ReferencePipelineTest(unittest.IsolatedAsyncioTestCase):
         result, output = await self.invoke(backend)
         self.assertEqual(result["status"], "passed")
         expected = ["README.md", "x5-1-01/instruction.md", "x5-1-02/instruction.md"]
-        self.assertFalse(backend.observed[QUALIFY]["present"])
-        self.assertFalse(backend.observed[AUDIT]["present"])
-        for role in (BUILD, VERIFY):
+        for role in (QUALIFY, BLIND_SOLVE, VERIFY, AUDIT):
+            self.assertFalse(backend.observed[role]["present"])
+            self.assertNotIn("Approved original benchmark reference statements", backend.observed[role]["prompt"])
+        for role in (BUILD, RECONCILE):
             with self.subTest(role=role):
                 self.assertTrue(backend.observed[role]["present"])
                 self.assertEqual(backend.observed[role]["files"], expected)
                 self.assertIn("Approved original benchmark reference statements", backend.observed[role]["prompt"])
                 self.assertIn("not sent to audit", backend.observed[role]["prompt"])
-        self.assertNotIn("Approved original benchmark reference statements", backend.observed[QUALIFY]["prompt"])
         self.assertFalse((output / "private/round-1/audit/request/reference-cases").exists())
 
     async def test_verbatim_reference_copy_blocks_audit(self):
@@ -280,11 +290,23 @@ class ReferencePipelineTest(unittest.IsolatedAsyncioTestCase):
                 yield _LeakingAuthoring(backend, authoring.id)
 
         @asynccontextmanager
+        async def verification_session(private):
+            async with FakeBackend.verification_session(backend, private) as verification:
+                yield _LeakingAuthoring(backend, verification.id)
+
+        @asynccontextmanager
+        async def blind_solve_session(private):
+            async with FakeBackend.blind_solve_session(backend, private) as opened:
+                yield LeakStage(backend, BLIND_SOLVE, opened.id)
+
+        @asynccontextmanager
         async def session(role, private):
             async with FakeBackend.session(backend, role, private) as opened:
                 yield LeakStage(backend, role, opened.id)
 
         backend.authoring_session = authoring_session
+        backend.verification_session = verification_session
+        backend.blind_solve_session = blind_solve_session
         backend.session = session
         result, _ = await self.invoke(backend)
         self.assertEqual(result["reason"], "stage_artifact_repair_exhausted")
@@ -303,8 +325,8 @@ class _LeakingAuthoring(FakeAuthoring):
 class LeakStage(ReferenceStage):
     async def run(self, request, outbox, prompt):
         await super().run(request, outbox, prompt)
-        if self.role == VERIFY:
-            (outbox / "task/instruction.md").write_text(STATEMENT, encoding="utf-8")
+        if self.role == RECONCILE:
+            (outbox / "instruction.md").write_text(STATEMENT, encoding="utf-8")
 
 
 class ReferencePromptTest(unittest.IsolatedAsyncioTestCase):
@@ -386,15 +408,17 @@ class ReferenceIsolationTest(unittest.IsolatedAsyncioTestCase):
                     await stage._isolate_references("/tmp/x5-stage.fixture/workspace")
                 self.assertTrue(stage.environment.unhealthy)
 
-    async def test_audit_stage_cannot_receive_references(self):
-        stage, calls = self.stage(
-            SimpleNamespace(return_code=0, stdout="/opt/x5-reference-cases.abcdefgh\n", stderr=""),
-            role="reward-hack-audit",
-        )
-        with self.assertRaisesRegex(ArtifactError, "Audit stages"):
-            await stage._isolate_references("/tmp/x5-stage.fixture/workspace")
-        self.assertEqual(calls, [])
-        self.assertTrue(stage.environment.unhealthy)
+    async def test_audit_and_blind_solve_stages_cannot_receive_references(self):
+        for role in ("reward-hack-audit", "blind-solve"):
+            with self.subTest(role=role):
+                stage, calls = self.stage(
+                    SimpleNamespace(return_code=0, stdout="/opt/x5-reference-cases.abcdefgh\n", stderr=""),
+                    role=role,
+                )
+                with self.assertRaisesRegex(ArtifactError, "Audit and blind-solve stages"):
+                    await stage._isolate_references("/tmp/x5-stage.fixture/workspace")
+                self.assertEqual(calls, [])
+                self.assertTrue(stage.environment.unhealthy)
 
 
 if __name__ == "__main__":

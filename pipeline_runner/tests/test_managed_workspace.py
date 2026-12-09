@@ -6,8 +6,11 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+from pipeline_runner.backends.paper_nfs import PaperNFS
 from pipeline_runner.packaging.artifacts import ArtifactError, pack, release_digest, unpack
-from pipeline_runner.runtime.pipeline import AUDIT, BUILD, QUALIFY, VERIFY, Pipeline
+from pipeline_runner.runtime.pipeline import (
+    AUDIT, BLIND_SOLVE, BUILD, QUALIFY, RECONCILE, VERIFY, Pipeline,
+)
 from pipeline_runner.runtime.workspace import Workspace, publish_task
 from pipeline_runner.tests.test_pipeline import FakeAuthoring, FakeBackend, FakeStage, GATES, use_test_skills
 
@@ -82,6 +85,23 @@ class PaperStoreTest(unittest.TestCase):
             with self.assertRaisesRegex(ArtifactError, "Invalid paper ID"):
                 workspace.store_paper(source, "../escape")
 
+    def test_raw_paper_tree_is_rejected_as_an_nfs_reference(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Workspace(Path(tmp) / "agent_workspace", "batch-one", "run-one")
+            workspace.prepare()
+            raw = workspace.root / "papers" / "PMC123"
+            raw.mkdir()
+            (raw / "paper.txt").write_text("1, 2, 3")
+            reference = PaperNFS(
+                paper_id="PMC123",
+                path="x5-papers-v1/PMC123/" + "a" * 64,
+                digest="a" * 64,
+                verify=True,
+            )
+
+            with self.assertRaisesRegex(ArtifactError, "local tree"):
+                workspace.store_paper(reference, "PMC123")
+
 
 class ManagedWorkspaceTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -96,13 +116,28 @@ class ManagedWorkspaceTest(unittest.IsolatedAsyncioTestCase):
                 async with super().authoring_session(private) as session:
                     yield Authoring(self, session.id)
 
+            @asynccontextmanager
+            async def verification_session(self, private):
+                async with super().verification_session(private) as session:
+                    yield Authoring(self, session.id)
+
+            @asynccontextmanager
+            async def blind_solve_session(self, private):
+                async with super().blind_solve_session(private) as session:
+                    yield Stage(self, BLIND_SOLVE, session.id)
+
+            @asynccontextmanager
+            async def session(self, role, private):
+                async with super().session(role, private) as opened:
+                    yield Stage(self, role, opened.id)
+
         class Authoring(FakeAuthoring):
             def stage(self, role, **kwargs):
                 return Stage(self.backend, role, self.id)
 
         class Stage(FakeStage):
             async def run(self, request, outbox, prompt, *, paper=None):
-                if self.role == AUDIT:
+                if self.role in (AUDIT, BLIND_SOLVE, VERIFY):
                     owner.assertIsNone(paper)
                     owner.assertFalse((request / "inbox/paper").exists())
                 else:
@@ -125,14 +160,17 @@ class ManagedWorkspaceTest(unittest.IsolatedAsyncioTestCase):
                         "run_dir": layout.run_dir}
                 result = await runner.run(**args)
                 self.assertEqual(result["status"], "passed", result)
-                self.assertEqual([call[0] for call in backend.calls], [QUALIFY, BUILD, VERIFY, AUDIT])
+                self.assertEqual(
+                    [call[0] for call in backend.calls],
+                    [QUALIFY, BUILD, BLIND_SOLVE, RECONCILE, VERIFY, AUDIT],
+                )
                 self.assertFalse((layout.run_dir / "task").exists())
                 task = layout.delivery / "task"
                 self.assertEqual(Path(result["task"]), task)
                 self.assertEqual(result["package_sha256"], release_digest(task))
                 self.assertTrue((layout.run_dir / "result.json").is_file())
                 self.assertEqual(await runner.run(**args, resume=True), result)
-                self.assertEqual(len(backend.calls), 4)
+                self.assertEqual(len(backend.calls), 6)
             self.assertEqual(len(list((work / "papers").iterdir())), 1)
             self.assertEqual([path.name for path in (work / "papers").iterdir()], ["benign"])
             (layout.observability / "state").mkdir(parents=True)

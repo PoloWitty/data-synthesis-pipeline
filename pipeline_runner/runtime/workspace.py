@@ -11,7 +11,9 @@ from tempfile import TemporaryDirectory
 from ..backends.paper_nfs import (
     PaperNFS, read_paper_reference, write_paper_reference,
 )
-from ..packaging.artifacts import ArtifactError, release_digest, tree_files
+from ..packaging.artifacts import (
+    PAPER_MAX_BYTES, PAPER_MAX_FILES, ArtifactError, release_digest, tree_files,
+)
 from .checkpoints import directory, present
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
@@ -82,6 +84,11 @@ class Workspace:
             if target.is_symlink() or not target.is_dir():
                 raise ArtifactError("Stored paper is not a directory")
             existing = read_paper_reference(target)
+            if existing is None:
+                raise ArtifactError(
+                    "Stored paper is a local tree, not an NFS reference; "
+                    "use a fresh workspace or remove the raw paper tree"
+                )
             if existing != reference:
                 raise ArtifactError("Paper content changed for an existing paper ID")
             marker = target / ".x5-paper.json"
@@ -124,15 +131,15 @@ class Workspace:
             raise ArtifactError("Workspace inputs must come from the papers directory")
         if papers.is_relative_to(source):
             raise ArtifactError("Paper input cannot contain the workspace paper store")
-        files = list(tree_files(source))
+        files = list(tree_files(source, max_bytes=PAPER_MAX_BYTES, max_files=PAPER_MAX_FILES))
         if not files:
             raise ArtifactError("Paper directory is empty")
-        digest = release_digest(source)
+        digest = release_digest(source, max_bytes=PAPER_MAX_BYTES, max_files=PAPER_MAX_FILES)
         target = papers / paper_id
         if present(target):
             if target.is_symlink() or not target.is_dir():
                 raise ArtifactError("Stored paper is not a directory")
-            if release_digest(target) != digest:
+            if release_digest(target, max_bytes=PAPER_MAX_BYTES, max_files=PAPER_MAX_FILES) != digest:
                 raise ArtifactError("Paper content changed for an existing paper ID")
             return target
         with TemporaryDirectory(prefix=".import-", dir=papers) as tmp:
@@ -143,14 +150,14 @@ class Workspace:
                 dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 shutil.copyfile(file, dst)
                 dst.chmod(file.stat().st_mode & 0o777)
-            if release_digest(staging) != digest:
+            if release_digest(staging, max_bytes=PAPER_MAX_BYTES, max_files=PAPER_MAX_FILES) != digest:
                 raise ArtifactError("Paper changed during snapshot")
             try:
                 staging.rename(target)
             except OSError as exc:
                 if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY):
                     raise
-        if release_digest(target) != digest:
+        if release_digest(target, max_bytes=PAPER_MAX_BYTES, max_files=PAPER_MAX_FILES) != digest:
             raise ArtifactError("Stored paper does not match its snapshot digest")
         return target
 

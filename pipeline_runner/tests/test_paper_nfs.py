@@ -87,7 +87,7 @@ class PaperNFSValidationTest(unittest.TestCase):
         for value in (
             "../papers/one", "papers/../one", "/etc/passwd", "papers//one",
             "papers/one\n", "papers/one\\two", f"/{NFS_EXPORT}/../one",
-            "198.51.100.11:/other/export/paper",
+            f"{NFS_SERVER}:/other/export/paper",
         ):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 PaperNFS.parse(value, "paper-one", DIGEST)

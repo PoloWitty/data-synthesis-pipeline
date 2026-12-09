@@ -2,7 +2,8 @@
 const $ = id => document.getElementById(id);
 const stage = {
   "data-qualification":"数据检验", "task-construction":"出题",
-  "verifier-authoring":"verifier 编写", "reward-hack-audit":"hackCheck", "difficulty-calibration":"难度校准",
+  "blind-solve":"盲算试做", "spec-reconcile":"对账定稿",
+  "verifier-authoring":"verifier 打包", "reward-hack-audit":"hackCheck", "difficulty-calibration":"难度校准",
 };
 const phase = {
   starting:"准备中", sandbox_setup:"启动沙箱", sandbox_cleanup:"清理沙箱",
@@ -18,11 +19,14 @@ const status = {
 const probe = {command_running:"命令仍在运行", command_not_listed:"未查到对应命令", probe_unavailable:"探测暂不可用"};
 const short = {
   "data-qualification":"检验", "task-construction":"出题",
-  "verifier-authoring":"verifier", "reward-hack-audit":"hackCheck", "difficulty-calibration":"校准",
+  "blind-solve":"盲算", "spec-reconcile":"对账",
+  "verifier-authoring":"打包", "reward-hack-audit":"hackCheck", "difficulty-calibration":"校准",
 };
-const verdict = {accept:"接受", reject:"拒绝", ready:"就绪", revise:"需修订", pass:"通过", fail:"未通过"};
+const verdict = {accept:"接受", reject:"拒绝", ready:"就绪", revise:"需修订", pass:"通过", fail:"未通过", completed:"完成"};
 const loopStages = {
   "task-construction":[["calibration_round","大"],["outer","中"],["inner","小"]],
+  "blind-solve":[["inner","小"]],
+  "spec-reconcile":[["inner","小"]],
   "verifier-authoring":[["inner","小"]],
   "reward-hack-audit":[["outer","中"]],
   "difficulty-calibration":[["calibration_round","大"]],
@@ -35,6 +39,7 @@ function loops(item, compact = false) {
 function loopText(context) {
   if (!context) return "—";
   if (context.medium == null) return `大循环 ${context.big}`;
+  if (context.inner == null) return `大循环 ${context.big} · 中循环 ${context.medium}`;
   return `大循环 ${context.big} · 中循环 ${context.medium} · 小循环 ${context.inner}`;
 }
 function loopStarts(rows) {
@@ -53,7 +58,7 @@ function loopStarts(rows) {
       context = {
         big: item.calibration_round ?? state.big ?? 1,
         medium: item.outer ?? state.medium ?? 1,
-        inner: item.inner ?? state.inner ?? 1,
+        inner: item.inner ?? (role === "task-construction" ? (state.inner ?? 1) : null),
       };
     }
     if (context) {
@@ -64,7 +69,12 @@ function loopStarts(rows) {
     }
     row.startLevel = null;
     row.context = null;
-    if (role === "task-construction" && context) {
+    const startsRound = context && (
+      role === "task-construction"
+      || ((role === "spec-reconcile" || role === "verifier-authoring")
+          && (!previous || previous.big !== context.big || previous.medium !== context.medium))
+    );
+    if (startsRound) {
       row.context = context;
       if (!previous || previous.big !== context.big) {
         row.startLevel = 0;
@@ -85,12 +95,12 @@ function loopStarts(rows) {
   }
   return rows;
 }
-const tone = value => ["accept","ready","pass"].includes(value) ? "ok" :
+const tone = value => ["accept","ready","pass","completed"].includes(value) ? "ok" :
   ["revise","timeout"].includes(value) ? "warn" :
   ["reject","fail","error"].includes(value) ? "bad" : "";
 function stageChain(stages) {
   return stages.map(item => {
-    const mark = ["accept","ready","pass"].includes(item.state) ? "✓" :
+    const mark = ["accept","ready","pass","completed"].includes(item.state) ? "✓" :
       ["reject","fail","error"].includes(item.state) ? "✗" : "↻";
     const mean = Number.isFinite(item.mean_reward) ? ` ${item.mean_reward.toFixed(2)}` : "";
     const rounds = loops(item, true);

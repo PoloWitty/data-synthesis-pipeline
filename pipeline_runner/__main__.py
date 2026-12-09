@@ -5,23 +5,27 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import signal
 import sys
 from functools import partial
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from .packaging.artifacts import ArtifactError
 from .packaging.lint import harbor_lint
-from .backends.e2b import E2BBackend
+from .backends.e2b import E2BBackend, VerifierModel
 from .backends.egress import DEFAULT_MODEL_URL, ModelEndpoint
+from .backends.handoff_nfs import NFSHandoff, mounted_root
 from .backends.rollout import RolloutCalibrator
 from .backends.paper_ingest import PaperIngest
 from .backends.paper_nfs import (
     PaperNFS, read_paper_reference, standalone_paper_reference,
 )
-from .backends.scratch_nfs import ScratchNFS, require_nfs_config, validate_batch
+from .backends.scratch_nfs import MountedScratchNFS, ScratchNFS, require_nfs_config, validate_batch
 from .observability.observe import DEFAULT_ROOT
+from .runtime import MAX_STAGE_TIMEOUT
 from .runtime.env_file import load_env_file
 from .runtime.failures import InfrastructureFailure
 from .runtime.pipeline import CAPABILITIES, Pipeline, skills_directory, validate_skills
@@ -62,6 +66,28 @@ async def run_until_interrupted(runner, **options):
         loop.remove_signal_handler(signal.SIGTERM)
 
 
+async def gate_on_local_disk(candidate, response, work_dir, *, previous):
+    """Keep executable verifier scratch off the controller's noexec NFS mount."""
+    with TemporaryDirectory(prefix="x5-regression-", dir="/tmp") as tmp:
+        local = Path(tmp) / "regression"
+        report = await gate(candidate, response, local, previous=previous, samples_only=True)
+        # Verifier-written logs are untrusted (they can even be special files).
+        # Keep the report, fixture manifest and controller-captured diagnostics.
+        work_dir.mkdir(mode=0o700, parents=True)
+        for name in ("report.json", "fixtures.json"):
+            shutil.copyfile(local / name, work_dir / name)
+        cases = work_dir / "cases"
+        cases.mkdir(mode=0o700)
+        for case in (local / "cases").iterdir():
+            target = cases / case.name
+            target.mkdir(mode=0o700)
+            for name in ("stdout.txt", "stderr.txt", "exit-code.txt"):
+                source = case / name
+                if not source.is_symlink() and source.is_file():
+                    shutil.copyfile(source, target / name)
+        return report
+
+
 def checkpoint_clean(argv, *, prog="python -m pipeline_runner checkpoint-clean"):
     parser = argparse.ArgumentParser(
         prog=prog,
@@ -70,14 +96,21 @@ def checkpoint_clean(argv, *, prog="python -m pipeline_runner checkpoint-clean")
     parser.add_argument("--batch", required=True)
     parser.add_argument("--pool", choices=["pilot", "production"], default="pilot")
     parser.add_argument("--template", default=os.environ.get("X5_E2B_TEMPLATE_ID"))
+    parser.add_argument("--handoff-nfs-root", type=Path,
+                        help="Preview or clean checkpoints written by a controller on this NFS mount")
     parser.add_argument("--apply", action="store_true",
                         help="Delete checkpoints; use only after confirming the batch is stopped and no longer needed")
     args = parser.parse_args(argv)
-    if not args.template or not os.environ.get("E2B_API_KEY"):
+    if args.handoff_nfs_root is None and (not args.template or not os.environ.get("E2B_API_KEY")):
         parser.error("Set --template (or X5_E2B_TEMPLATE_ID) and E2B_API_KEY")
     try:
-        require_nfs_config()
-        result = asyncio.run(ScratchNFS(args.template, args.pool, args.batch).clean(apply=args.apply))
+        if args.handoff_nfs_root is None:
+            require_nfs_config()
+        store = (
+            ScratchNFS(args.template, args.pool, args.batch) if args.handoff_nfs_root is None
+            else MountedScratchNFS(mounted_root(args.handoff_nfs_root), args.batch)
+        )
+        result = asyncio.run(store.clean(apply=args.apply))
     except (InfrastructureFailure, ValueError) as exc:
         parser.error(str(exc))
     except (ArtifactError, OSError) as exc:
@@ -155,7 +188,6 @@ def cli():
 
         return dashboard_cli(sys.argv[2:])
     if len(sys.argv) > 1 and sys.argv[1] in ("checkpoint-clean", "scratch-clean"):
-        load_env_file(Path.cwd() / ".env", override=True)
         return checkpoint_clean(sys.argv[2:], prog=f"python -m pipeline_runner {sys.argv[1]}")
     # LLM API settings are read from .env in the current directory. The batch
     # driver runs the child from the project root, so it finds the same file as
@@ -205,13 +237,19 @@ def cli():
                         help="Deprecated alias for --checkpoint-batch (or set X5_SCRATCH_BATCH)")
     parser.add_argument("--template", default=os.environ.get("X5_E2B_TEMPLATE_ID"))
     parser.add_argument("--pool", choices=["pilot", "production"], default="pilot")
-    parser.add_argument("--model", default=os.environ.get("X5_CLAUDE_MODEL"))
+    parser.add_argument("--model", default=os.environ.get("X5_CLAUDE_MODEL"),
+                        help="Model for qualification, construction, verifier authoring and hackCheck (or X5_CLAUDE_MODEL)")
     parser.add_argument("--rollout-base-template", default=os.environ.get("X5_ROLLOUT_BASE_TEMPLATE"),
-                         help="E2B base for audited task images and difficulty calibration")
+                        help="E2B base for audited task images and difficulty calibration")
     parser.add_argument("--rollout-model", default=os.environ.get("X5_ROLLOUT_MODEL"),
                         help="Model for difficulty calibration (default: the authoring model)")
     parser.add_argument("--sandbox-user", default="user")
-    parser.add_argument("--stage-timeout", type=int, default=3600)
+    parser.add_argument(
+        "--handoff-nfs-root", type=Path, default=os.environ.get("X5_HANDOFF_NFS_ROOT"),
+        help="Use the mounted project NFS export for stage transfers (or X5_HANDOFF_NFS_ROOT)",
+    )
+    parser.add_argument("--stage-timeout", type=int, default=MAX_STAGE_TIMEOUT,
+                        help=f"Per-authoring-stage deadline in seconds (60..{MAX_STAGE_TIMEOUT})")
     parser.add_argument("--run-timeout", type=int, default=21600, help="Hard timeout for this paper × capability in seconds")
     parser.add_argument("--agent-idle-sec", type=int, default=180, help="Warn after this many seconds without agent events")
     parser.add_argument("--observability-dir", type=Path)
@@ -271,17 +309,19 @@ def cli():
     if args.reference_case and not args.approved_reference_cases:
         parser.error("Screen every reference case's instruction.md as harmless, then pass "
                      "--approved-reference-cases")
-    if not args.template or not args.model:
-        parser.error("Set --template and --model (or X5_E2B_TEMPLATE_ID and X5_CLAUDE_MODEL)")
+    if not args.template:
+        parser.error("Set --template (or X5_E2B_TEMPLATE_ID)")
     if not args.rollout_base_template or not args.rollout_base_template.strip():
         parser.error("Set --rollout-base-template (or X5_ROLLOUT_BASE_TEMPLATE)")
+    if not args.model or not args.model.strip():
+        parser.error("Set --model (or X5_CLAUDE_MODEL)")
     if "/" in args.model and not args.model.startswith("anthropic/"):
         parser.error("Use an Anthropic model ID; for Messages gateways use ANTHROPIC_BASE_URL")
     rollout_model = (args.rollout_model or args.model).strip()
     if not rollout_model or ("/" in rollout_model and not rollout_model.startswith("anthropic/")):
-        parser.error("Use a Claude or Anthropic Messages model ID for --rollout-model")
-    if not 60 <= args.stage_timeout <= 7200 or args.max_turns < 0:
-        parser.error("stage-timeout must be 60..7200 and max-turns must be 0 or positive")
+        parser.error("Set --rollout-model (or X5_ROLLOUT_MODEL) to an Anthropic model ID")
+    if not 60 <= args.stage_timeout <= MAX_STAGE_TIMEOUT or args.max_turns < 0:
+        parser.error(f"stage-timeout must be 60..{MAX_STAGE_TIMEOUT} and max-turns must be 0 or positive")
     if args.run_timeout < 1 or args.agent_idle_sec < 1:
         parser.error("run-timeout and agent-idle-sec must be positive")
     if not re.fullmatch(r"[a-z_][a-z0-9_-]*", args.sandbox_user) or args.sandbox_user == "root":
@@ -294,8 +334,18 @@ def cli():
     if checkpoint_batch is not None:
         try:
             validate_batch(checkpoint_batch)
-            require_nfs_config()
+            if args.handoff_nfs_root is None:
+                require_nfs_config()
         except ValueError as exc:
+            parser.error(str(exc))
+    handoff = None
+    if args.handoff_nfs_root is not None:
+        try:
+            handoff = NFSHandoff(args.handoff_nfs_root)
+            work_root = workspace.root if workspace else args.run_dir.resolve()
+            if work_root == handoff.root or not work_root.is_relative_to(handoff.root):
+                parser.error("Place the managed workspace or run directory under the NFS mount for recovery")
+        except (OSError, ValueError) as exc:
             parser.error(str(exc))
     if not os.environ.get("E2B_API_KEY"):
         parser.error("Configure E2B_API_KEY in the controller's environment")
@@ -303,10 +353,26 @@ def cli():
         "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
     )):
         parser.error("Configure a scoped Claude credential in the controller's environment")
+    # Keep the dedicated token out of Harbor child processes and candidate
+    # verifier.env placeholder resolution. Only the verification stages get it.
+    verifier_base = os.environ.get("X5_VERIFIER_BASE_URL", "").strip()
+    verifier_uses_primary = not verifier_base or verifier_base == "primary"
+    verifier_token = os.environ.pop("X5_VERIFIER_AUTH_TOKEN", "").strip()
+    if not verifier_uses_primary and not verifier_token:
+        parser.error("Set X5_VERIFIER_AUTH_TOKEN in .env for the verifier authoring gateway")
     try:
         endpoint = ModelEndpoint.parse(os.environ.get("ANTHROPIC_BASE_URL") or DEFAULT_MODEL_URL)
+        verifier_endpoint = (
+            endpoint if verifier_uses_primary else
+            ModelEndpoint.parse(verifier_base, variable="X5_VERIFIER_BASE_URL")
+        )
     except ValueError as exc:
         parser.error(str(exc))
+    verifier_model_id = os.environ.get("X5_VERIFIER_MODEL", "").strip() or args.model
+    verifier = VerifierModel(
+        verifier_model_id,
+        verifier_endpoint, None if verifier_uses_primary else verifier_token,
+    )
     for dependency, expected in {"harbor": "0.26.0", "e2b": "2.64.0"}.items():
         try:
             installed = version(dependency)
@@ -387,20 +453,31 @@ def cli():
         claude_user=args.sandbox_user, model_endpoint=endpoint,
         max_turns=args.max_turns or None, idle_sec=args.agent_idle_sec,
         paper_nfs=reference is not None,
+        # Qualification and hackCheck use the authoring model; calibration uses
+        # the configured rollout model.
+        sage_model=args.model, verifier=verifier,
+        handoff=handoff,
+        batch=workspace.batch if workspace is not None else None,
+        run_id=workspace.run_id if workspace is not None else None,
     )
     # Harbor's ATIF converter can price tokens using LiteLLM's local cost map.
     # Do not let loading that optional map make an outbound request by default.
     os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     try:
-        scratch = ScratchNFS(args.template, args.pool, checkpoint_batch) if checkpoint_batch else None
+        scratch = None
+        if checkpoint_batch:
+            if handoff is None:
+                scratch = ScratchNFS(args.template, args.pool, checkpoint_batch)
+            else:
+                scratch = MountedScratchNFS(handoff.root, checkpoint_batch)
         runner = Pipeline(backend, harbor_lint,
                           observability=workspace.observability if workspace else args.observability_dir or DEFAULT_ROOT,
                           run_timeout=args.run_timeout, scratch_store=scratch,
-                           reference_cases=references, workspace=workspace, skills_dir=skills_dir,
-                          regression=partial(gate, samples_only=True),
+                          reference_cases=references, workspace=workspace, skills_dir=skills_dir,
+                          regression=gate_on_local_disk if handoff else partial(gate, samples_only=True),
                           validate_regression=partial(validate_handoff, samples_only=True), calibrate=RolloutCalibrator(
-                               model=rollout_model,
-                               base_template=args.rollout_base_template, pool=args.pool, model_endpoint=endpoint,
+                              model=rollout_model,
+                              base_template=args.rollout_base_template, pool=args.pool, model_endpoint=endpoint,
                           ))
         result = asyncio.run(run_until_interrupted(
             runner,

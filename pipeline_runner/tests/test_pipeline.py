@@ -10,45 +10,108 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from pipeline_runner.artifacts import ArtifactError, clean_release, read_json, release_digest, unpack, write_json
-from pipeline_runner.pipeline import AUDIT, BUILD, CAPABILITIES, QUALIFY, VERIFY, Pipeline, _runs, stage_files
-from pipeline_runner.runtime.pipeline import AUDIT_ASSETS, HARBOR_TEMPLATE
+from pipeline_runner.pipeline import (
+    AUDIT, BLIND_SOLVE, BUILD, CAPABILITIES, QUALIFY, RECONCILE, REPO, VERIFY,
+    Pipeline, _runs, stage_files,
+)
+from pipeline_runner.runtime.candidates import CANDIDATE_COUNT, validate_assessments, validate_candidates
+from pipeline_runner.runtime.pipeline import (
+    ARTIFACT_REPAIR_LIMIT, AUDIT_ASSETS, CONSTRUCTION_CONTRACT, HARBOR_DOCKERFILE, HARBOR_TEMPLATE,
+    INSTRUCTIONS, PACKAGING_RHA_CONTRACT, RECONCILE_CONTRACT,
+)
 
+CANONICAL_DOCKERFILE = HARBOR_DOCKERFILE.read_text(encoding="utf-8")
 
 REGRESSIONS = [
     {"kind": kind, "status": "pass", "evidence": f"test {kind}"}
     for kind in ("positive", "negative")
 ]
-FINDING = {"id": "boundary-rule", "issue": "Missing boundary rule",
+FINDING = {"id": "boundary-rule", "owner": "verifier", "issue": "Missing boundary rule",
            "evidence": "tests/test.sh", "action": "Clarify and retest"}
+CANDIDATE_ASSESSMENTS = [
+    {"id": f"candidate-{i}", "difficulty_score": 8 if i == 1 else 6,
+     "solvable": True, "rationale": "Fixture assessment"}
+    for i in range(CANDIDATE_COUNT)
+]
 
 
-def package(path, *, user="analyst", separate="separate", difficulty="medium"):
+def package(path, *, user="analyst", separate="separate", difficulty="hard", include_data=True):
     for folder in ("environment", "tests"):
         (path / folder).mkdir(parents=True, exist_ok=True)
+    if include_data:
+        (path / "environment/data").mkdir(parents=True, exist_ok=True)
+        (path / "environment/data/input.csv").write_text("x\n1\n2\n", encoding="utf-8")
     (path / "task.toml").write_text(
-        f'schema_version = "1.4"\n[agent]\nuser = "{user}"\n'
+        f'schema_version = "1.4"\nartifacts = ["/app/answer.json"]\n'
+        f'[agent]\nuser = "{user}"\n'
         f'[verifier]\nenvironment_mode = "{separate}"\n[metadata]\ndifficulty = "{difficulty}"\n',
+        encoding="utf-8",
     )
-    (path / "instruction.md").write_text("Calculate a sample mean.")
-    (path / "environment/Dockerfile").write_text("FROM python:3.12-slim\n")
-    (path / "tests/test.sh").write_text("#!/bin/bash\n")
-    return ["task.toml", "instruction.md", "environment/Dockerfile", "tests/test.sh"]
+    (path / "instruction.md").write_text("Calculate a sample mean from /app/data/input.csv.", encoding="utf-8")
+    (path / "environment/Dockerfile").write_text(CANONICAL_DOCKERFILE, encoding="utf-8")
+    (path / "tests/test.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+    files = ["task.toml", "instruction.md", "environment/Dockerfile", "tests/test.sh"]
+    if include_data:
+        files.append("environment/data/input.csv")
+    return files
 
 
 def construction(outbox, status="ready"):
     record = {"status": status}
     if status == "ready":
         rows = []
-        for i, (tier, minutes) in enumerate([("easy", 10), ("hard", 120)] + [("medium", 60)] * 8):
+        for i in range(CANDIDATE_COUNT):
             cid = f"candidate-{i}"
             draft = outbox / "candidates" / cid
-            package(draft / "task", difficulty=tier)
-            write_json(draft / "task-spec.json", {"task_id": cid})
-            rows.append({"id": cid, "difficulty": tier, "expert_minutes": minutes})
+            (draft / "data").mkdir(parents=True, exist_ok=True)
+            (draft / "instruction.md").write_text("Calculate a sample mean from /app/data/input.csv.", encoding="utf-8")
+            (draft / "data/input.csv").write_text("x\n1\n2\n", encoding="utf-8")
+            write_json(draft / "task-spec.json", {"task_id": cid, "answer_artifacts": ["/app/answer.json"]})
+            rows.append({"id": cid, "difficulty": "hard", "expert_minutes": 20 + 5 * i})
         record["candidates"] = rows
     else:
         record["findings"] = [FINDING]
     write_json(outbox / "construction.json", record)
+
+
+def write_blind_solve(outbox, cids):
+    rows = []
+    for cid in cids:
+        cdir = outbox / "candidates" / cid
+        (cdir / "answer/app").mkdir(parents=True)
+        (cdir / "solve.py").write_text("print('ok')\n", encoding="utf-8")
+        write_json(cdir / "answer/app/answer.json", {"mean": 1.5})
+        rows.append({"id": cid, "status": "solved", "computed_summary": "mean=1.5", "ambiguities": []})
+    write_json(outbox / "blind-report.json", {"candidates": rows})
+
+
+def write_reconcile(outbox, verdict="ready", selected="candidate-1", assessments=None, instruction=None):
+    if verdict != "ready":
+        record = {"verdict": verdict, "findings": [FINDING]}
+        if assessments is not None:
+            record["candidate_assessments"] = assessments
+        write_json(outbox / "reconcile.json", record)
+        return
+    write_json(outbox / "reconcile.json", {
+        "verdict": "ready",
+        "selected_candidate_id": selected,
+        "difficulty": "hard",
+        "answer_artifacts": ["/app/answer.json"],
+        "extra_pip_packages": [],
+        "extra_apt_packages": [],
+        "candidate_assessments": assessments if assessments is not None else CANDIDATE_ASSESSMENTS,
+        "reconciliation_summary": "Blind solve and reference agree.",
+    })
+    (outbox / "instruction.md").write_text(
+        instruction or "Calculate a sample mean from /app/data/input.csv.", encoding="utf-8",
+    )
+    (outbox / "data").mkdir(parents=True, exist_ok=True)
+    (outbox / "data/input.csv").write_text("x\n1\n2\n", encoding="utf-8")
+    write_json(outbox / "reference.json", {"mean": 1.5})
+    write_json(outbox / "scoring-blueprint.json", {"components": [{"id": "science", "weight": 1.0}]})
+    (outbox / "solve.py").write_text("print('ok')\n", encoding="utf-8")
+    (outbox / "oracle/app").mkdir(parents=True, exist_ok=True)
+    write_json(outbox / "oracle/app/answer.json", {"mean": 1.5})
 
 
 async def regression_ok(candidate, verified, work_dir, *, previous=None):
@@ -66,18 +129,22 @@ def use_test_skills(test, capabilities=("x5-1",)):
     """Create synthetic skill files for testing staging without private inputs."""
     root = Path(test.enterContext(tempfile.TemporaryDirectory()))
     (root / "shared").mkdir()
-    (root / "shared/harbor-authoring.md").write_text("# Test-only Harbor guide\n")
+    for name in (CONSTRUCTION_CONTRACT, RECONCILE_CONTRACT, PACKAGING_RHA_CONTRACT):
+        (root / name).write_text(f"# Test-only {name.name}\n", encoding="utf-8")
     for capability in capabilities:
         references = root / capability / "references"
         references.mkdir(parents=True)
-        (references / "example.md").write_text("# Synthetic test reference\n")
+        (references / f"{capability}-delivery-contract.md").write_text("# Synthetic contract\n", encoding="utf-8")
+        (references / f"{capability}-task-examples.md").write_text("# Synthetic examples\n", encoding="utf-8")
         for role in (QUALIFY, BUILD, VERIFY, AUDIT):
             name = f"{capability}-{role}"
             skill = root / capability / name / "SKILL.md"
             skill.parent.mkdir()
+            extra = "\n## Capability-specific review\n- Check synthetic fixture rule.\n" if role == AUDIT else ""
             skill.write_text(
                 f"---\nname: {name}\ndescription: Test fixture only\n---\n"
-                "See [example](../references/example.md).\n"
+                f"See [contract](../references/{capability}-delivery-contract.md).\n{extra}",
+                encoding="utf-8",
             )
     test.enterContext(patch("pipeline_runner.runtime.pipeline.skills_directory", return_value=root))
     return root
@@ -106,18 +173,35 @@ class FakeStage:
         if self.role == BUILD:
             status = self.backend.build_statuses.popleft() if self.backend.build_statuses else "ready"
             construction(outbox, status)
+        if self.role == BLIND_SOLVE:
+            self.backend.test.assertFalse((inbox / "paper").exists())
+            self.backend.test.assertFalse((inbox / "task-external").exists())
+            self.backend.test.assertFalse(any(inbox.rglob("task-spec.json")))
+            cids = [c["id"] for c in read_json(inbox / "candidates.json")["candidates"]]
+            write_blind_solve(outbox, cids)
+        if self.role == RECONCILE:
+            self.backend.test.assertTrue((inbox / "draft/candidates/candidate-0/task-spec.json").is_file())
+            self.backend.test.assertTrue((inbox / "blind-solve/blind-report.json").is_file())
+            self.backend.test.assertTrue((inbox / "reconcile-contract.md").is_file())
+            verdict = self.backend.reconcile_verdicts.popleft() if self.backend.reconcile_verdicts else "ready"
+            write_reconcile(outbox, verdict=verdict)
         if self.role == VERIFY:
-            self.backend.test.assertFalse((inbox / "draft/candidates/candidate-0").exists())
-            self.backend.test.assertEqual(
-                len(read_json(inbox / "draft/construction.json")["candidates"]), 9,
-            )
+            self.backend.test.assertNotIn("/x5-verifier-blind-solve", prompt)
+            self.backend.test.assertIn("packaging-and-rha-contract.md", prompt)
+            self.backend.test.assertIn("Apply these capability-specific hackCheck criteria", prompt)
+            self.backend.test.assertTrue((inbox / "reconciled/reconcile.json").is_file())
+            self.backend.test.assertTrue((inbox / "reconciled/environment/Dockerfile").is_file())
             verdict = self.backend.verdicts.popleft()
-            write_json(outbox / "verification.json", {
-                "verdict": verdict, "findings": [FINDING] if verdict != "pass" else [],
-                "cases": REGRESSIONS, "selected_candidate_id": "candidate-2",
-            })
+            record = {
+                "verdict": verdict,
+                "findings": [FINDING] if verdict != "pass" else [],
+                "cases": REGRESSIONS,
+            }
+            if verdict == "revise" and self.backend.verify_revise_owners:
+                record["owner"] = self.backend.verify_revise_owners.popleft()
+            write_json(outbox / "verification.json", record)
             if verdict == "pass":
-                write_json(outbox / "scoring-plan.json", {"task_id": "example"})
+                write_json(outbox / "scoring-plan.json", {"components": [{"id": "science", "weight": 1.0}]})
                 files = package(outbox / "task", separate=self.backend.verifier_mode)
                 (outbox / "task" / "scratch.log").write_text("must not leave original sandbox")
                 write_json(outbox / "release-files.json", {"files": files})
@@ -125,24 +209,27 @@ class FakeStage:
             self.backend.test.assertIn("/x5-release-review", prompt)
             self.backend.test.assertIn("outbox/audit-error.json", prompt)
             self.backend.test.assertIn("not as a revision round", prompt)
-            self.backend.test.assertTrue({"task", "regression-report.json", "harbor-authoring.md"} <=
+            self.backend.test.assertTrue({"task", "regression-report.json", "packaging-and-rha-contract.md"} <=
                                          {p.name for p in inbox.iterdir()})
             self.backend.test.assertFalse((inbox / "task/scratch.log").exists())
             digest = release_digest(inbox / "task")
             self.backend.test.assertIn(digest, prompt)
             if self.backend.audit_error:
                 write_json(outbox / "audit-error.json", {
-                    "reason": self.backend.audit_error, "retryable": True,
+                    "reason": self.backend.audit_error, "retryable": self.backend.audit_error_retryable,
                 })
                 return
             verdict = self.backend.audits.popleft()
             feedback = inbox / "audit-feedback.json"
+            finding = dict(FINDING)
+            if verdict != "pass" and self.backend.audit_owners:
+                finding["owner"] = self.backend.audit_owners.popleft()
             write_json(outbox / "hack-audit.json", {
                 "verdict": verdict,
                 "package_sha256": digest if not self.backend.bad_digest else "incorrect",
                 "cases": REGRESSIONS if self.backend.audit_runs else [],
                 "unverified": [] if self.backend.audit_runs else ["runner report"],
-                "findings": [FINDING] if verdict != "pass" else [],
+                "findings": [finding] if verdict != "pass" else [],
                 "resolved_findings": [{"id": f["id"], "evidence": "Reviewed current package."}
                                       for f in read_json(feedback)["findings"]] if feedback.exists() else [],
             })
@@ -167,19 +254,24 @@ class FakeAuthoring:
 
 class FakeBackend:
     def __init__(self, test, *, decision="accept", verdicts=("pass",), audits=("pass",),
-                 bad_digest=False, audit_runs=True, audit_error=None, verifier_mode="separate",
-                 direction="calculate a mean", build_statuses=()):
+                 reconcile_verdicts=(), audit_owners=(), verify_revise_owners=(),
+                 bad_digest=False, audit_runs=True, audit_error=None, audit_error_retryable=True,
+                 verifier_mode="separate", direction="calculate a mean", build_statuses=()):
         self.test = test
         self.decision = decision
         self.direction = direction
         self.verdicts, self.audits = deque(verdicts), deque(audits)
+        self.reconcile_verdicts = deque(reconcile_verdicts)
+        self.audit_owners = deque(audit_owners)
+        self.verify_revise_owners = deque(verify_revise_owners)
         self.build_statuses = deque(build_statuses)
         self.bad_digest, self.audit_runs, self.audit_error = bad_digest, audit_runs, audit_error
+        self.audit_error_retryable = audit_error_retryable
         self.verifier_mode = verifier_mode
         self.calls, self.opened, self.closed = [], [], []
         self.repairs = []
         self.repair_response = lambda *_: None
-        self.assertions = dict.fromkeys((QUALIFY, BUILD, VERIFY, AUDIT), lambda _: None)
+        self.assertions = dict.fromkeys((QUALIFY, BUILD, BLIND_SOLVE, RECONCILE, VERIFY, AUDIT), lambda _: None)
 
     @asynccontextmanager
     async def authoring_session(self, private):
@@ -191,6 +283,24 @@ class FakeBackend:
             self.closed.append(("authoring", sid))
 
     @asynccontextmanager
+    async def blind_solve_session(self, private):
+        sid = f"vm-{len(self.opened)}"
+        self.opened.append((BLIND_SOLVE, sid))
+        try:
+            yield FakeStage(self, BLIND_SOLVE, sid)
+        finally:
+            self.closed.append((BLIND_SOLVE, sid))
+
+    @asynccontextmanager
+    async def verification_session(self, private):
+        sid = f"vm-{len(self.opened)}"
+        self.opened.append(("verification", sid))
+        try:
+            yield FakeAuthoring(self, sid)
+        finally:
+            self.closed.append(("verification", sid))
+
+    @asynccontextmanager
     async def session(self, role, private):
         sid = f"vm-{len(self.opened)}"
         self.opened.append((role, sid))
@@ -198,9 +308,6 @@ class FakeBackend:
             yield FakeStage(self, role, sid)
         finally:
             self.closed.append((role, sid))
-
-    def verification_session(self, private):
-        return self.session(VERIFY, private)
 
 
 class PipelineTest(unittest.IsolatedAsyncioTestCase):
@@ -216,8 +323,10 @@ class PipelineTest(unittest.IsolatedAsyncioTestCase):
         (paper / "paper.txt").write_text("A harmless synthetic bench fixture.")
         output = path / "output"
 
-        async def lint(candidate):
+        async def default_lint(candidate):
             self.assertTrue((candidate / "task.toml").is_file())
+
+        lint = gates.pop("lint", default_lint)
 
         result = await Pipeline(backend, lint, **(GATES | gates)).run(
             capability="x5-1", paper_id="fixture", paper=paper, run_dir=output,
@@ -264,16 +373,19 @@ class PipelineTest(unittest.IsolatedAsyncioTestCase):
     async def test_build_and_verifier_share_one_template(self):
         backend = FakeBackend(self)
         template = HARBOR_TEMPLATE.read_bytes()
+        dockerfile = HARBOR_DOCKERFILE.read_bytes()
 
         def assert_template(request):
             self.assertEqual((request / "inbox/harbor-task.toml").read_bytes(), template)
 
-        backend.assertions[BUILD] = backend.assertions[VERIFY] = assert_template
+        backend.assertions[VERIFY] = assert_template
         result, _ = await self.invoke(backend)
         self.assertEqual(result["status"], "passed")
         self.assertNotIn("harbor-task.toml", backend.calls[0][2])
+        self.assertNotIn("harbor-Dockerfile", backend.calls[1][2])
+        self.assertNotIn("harbor-task.toml", backend.calls[1][2])
         self.assertTrue(all("fixtures.example.json" not in inputs for _, _, inputs in backend.calls))
-        self.assertEqual(backend.calls[-1][2], ["harbor-authoring.md", "regression-report.json", "task"])
+        self.assertEqual(backend.calls[-1][2], ["packaging-and-rha-contract.md", "regression-report.json", "task"])
 
     async def test_invalid_construction_is_not_forwarded(self):
         class MinimalStage(FakeStage):
@@ -282,12 +394,10 @@ class PipelineTest(unittest.IsolatedAsyncioTestCase):
                 if self.role == QUALIFY:
                     write_json(outbox / "qualification.json", {"decision": "accept"})
                 elif self.role == BUILD:
-                    dockerfile = outbox / "candidates/candidate-2/task/environment/Dockerfile"
-                    dockerfile.write_text(dockerfile.read_text() + "COPY environment/data/ /app/data/\n")
+                    (outbox / "candidates/candidate-1/data/run.log").write_text("residue\n", encoding="utf-8")
                 elif self.role == VERIFY:
                     self.backend.test.assertIn('{"files":["task.toml"', prompt)
                     self.backend.test.assertIn("not objects or hashes", prompt)
-                    self.backend.test.assertFalse((request / "inbox/draft/task-spec.json").exists())
 
         class Authoring(FakeAuthoring):
             def stage(self, role, **kwargs):
@@ -302,14 +412,23 @@ class PipelineTest(unittest.IsolatedAsyncioTestCase):
         backend.authoring_session = authoring_session
         result, _ = await self.invoke(backend)
         self.assertEqual(result["reason"], "stage_artifact_repair_exhausted")
-        self.assertIn("Remove the leading environment/", result["detail"])
+        self.assertIn("disallowed suffix '.log'", result["detail"])
         self.assertEqual([role for role, *_ in backend.calls], [QUALIFY, BUILD])
 
     async def test_inner_retry_limit(self):
-        backend = FakeBackend(self, verdicts=("revise",) * 3)
+        backend = FakeBackend(
+            self,
+            verdicts=("revise",) * 3,
+            verify_revise_owners=("construction",) * 3,
+        )
         result, _ = await self.invoke(backend)
         self.assertEqual(result["reason"], "verification_attempts_exhausted")
-        self.assertEqual([x[0] for x in backend.calls], [QUALIFY, BUILD, VERIFY, BUILD, VERIFY, BUILD, VERIFY])
+        self.assertEqual(
+            [x[0] for x in backend.calls],
+            [QUALIFY, BUILD, BLIND_SOLVE, RECONCILE, VERIFY,
+             BUILD, BLIND_SOLVE, RECONCILE, VERIFY,
+             BUILD, BLIND_SOLVE, RECONCILE, VERIFY],
+        )
         builder = [x for x in backend.calls if x[0] == BUILD]
         self.assertEqual(len({x[1] for x in builder}), 1)
         self.assertIn("feedback.json", builder[1][2])
@@ -325,7 +444,7 @@ class PipelineTest(unittest.IsolatedAsyncioTestCase):
                     (outbox / "construction.json").write_text("{")
                 elif self.role == VERIFY:
                     write_json(outbox / "verification.json", {"decision": "pass"})
-                    self.backend.test.assertIn("top-level cases array", prompt)
+                    self.backend.test.assertIn("cases", prompt)
 
         class Authoring(FakeAuthoring):
             def stage(self, role, **kwargs):
@@ -346,23 +465,25 @@ class PipelineTest(unittest.IsolatedAsyncioTestCase):
                 write_json(outbox / "verification.json", {"verdict": "pass"})
             else:
                 self.assertIn("Missing scoring regression cases", feedback)
-                write_json(outbox / "verification.json", {
-                    "verdict": "pass", "cases": REGRESSIONS, "selected_candidate_id": "candidate-2",
-                })
+                write_json(outbox / "verification.json", {"verdict": "pass", "cases": REGRESSIONS})
+
+        class InvalidAuthoring(FakeAuthoring):
+            def stage(self, role, **kwargs):
+                return InvalidHandoff(self.backend, role, self.id)
 
         backend.authoring_session = authoring_session
         @asynccontextmanager
         async def verification_session(private):
-            async with backend.session(VERIFY, private) as stage:
-                yield InvalidHandoff(backend, VERIFY, stage.id)
+            async with FakeBackend.verification_session(backend, private) as verification:
+                yield InvalidAuthoring(backend, verification.id)
 
         backend.verification_session = verification_session
         backend.repair_response = repair
         result, output = await self.invoke(backend)
         self.assertEqual(result["reason"], "audit_passed")
-        self.assertEqual([call[0] for call in backend.calls], [QUALIFY, BUILD, VERIFY, AUDIT])
+        self.assertEqual([call[0] for call in backend.calls], [QUALIFY, BUILD, BLIND_SOLVE, RECONCILE, VERIFY, AUDIT])
         self.assertEqual([entry[:2] for entry in backend.repairs],
-                         [backend.calls[i][:2] for i in (1, 2, 2)])
+                         [backend.calls[i][:2] for i in (1, 4, 4)])
         attempt = output / "private/round-1/attempt-1"
         verify = attempt / "verifier"
         self.assertFalse((attempt.parent / "attempt-2").exists())
@@ -420,7 +541,7 @@ class PipelineTest(unittest.IsolatedAsyncioTestCase):
         result, _ = await self.invoke(backend)
         self.assertEqual(result["reason"], "audit_passed")
         self.assertEqual(result["outer"], 1)
-        self.assertEqual([role for role, _ in backend.opened], ["authoring", VERIFY, AUDIT])
+        self.assertEqual([role for role, _ in backend.opened], ["authoring", BLIND_SOLVE, "verification", AUDIT])
         self.assertEqual([x[:2] for x in backend.repairs], [backend.calls[-1][:2]])
 
     async def test_unavailable_session_is_not_reported_as_business_failure(self):
@@ -447,9 +568,14 @@ class PipelineTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(backend.repairs)
         self.assertFalse((output / "private/.qualification.complete.json").exists())
 
-    async def test_audit_feedback_reaches_both_agents_with_isolated_verification(self):
-        backend = FakeBackend(self, verdicts=("revise", "pass", "pass", "pass"),
-                              audits=("fail", "fail", "pass"))
+    async def test_audit_feedback_reaches_targeted_stages_and_construction_when_owned(self):
+        backend = FakeBackend(
+            self,
+            verdicts=("revise", "pass", "pass", "pass"),
+            audits=("fail", "fail", "pass"),
+            verify_revise_owners=("construction",),
+            audit_owners=("construction", "construction"),
+        )
         result, output = await self.invoke(backend)
         self.assertEqual(result["status"], "passed")
         self.assertEqual(result["outer"], 3)
@@ -460,8 +586,181 @@ class PipelineTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(authoring.isdisjoint({x[1] for x in backend.calls if x[0] == AUDIT}))
         for role in (BUILD, VERIFY):
             calls = [x for x in backend.calls if x[0] == role]
-            self.assertEqual(len({x[1] for x in calls}), 1 if role == BUILD else len(calls))
             self.assertEqual(sum("audit-feedback.json" in x[2] for x in calls), 2)
+
+    async def test_rha_owner_routes_directly_to_verifier_or_reconcile_and_skips_build(self):
+        with self.subTest(owner="verifier"):
+            backend = FakeBackend(self, verdicts=("pass", "pass"), audits=("fail", "pass"), audit_owners=("verifier",))
+            result, _ = await self.invoke(backend)
+            self.assertEqual(result["status"], "passed")
+            self.assertEqual(
+                [x[0] for x in backend.calls],
+                [QUALIFY, BUILD, BLIND_SOLVE, RECONCILE, VERIFY, AUDIT, VERIFY, AUDIT],
+            )
+            self.assertIn("audit-feedback.json", backend.calls[-2][2])
+
+        with self.subTest(owner="reconcile"):
+            backend = FakeBackend(self, verdicts=("pass", "pass"), audits=("fail", "pass"), audit_owners=("reconcile",))
+            result, _ = await self.invoke(backend)
+            self.assertEqual(result["status"], "passed")
+            self.assertEqual(
+                [x[0] for x in backend.calls],
+                [QUALIFY, BUILD, BLIND_SOLVE, RECONCILE, VERIFY, AUDIT, RECONCILE, VERIFY, AUDIT],
+            )
+            self.assertIn("audit-feedback.json", backend.calls[-3][2])
+
+        with self.subTest(mixed="verifier+reconcile->reconcile"):
+            backend = FakeBackend(self, verdicts=("pass", "pass"), audits=("fail", "pass"))
+            orig_run = FakeStage.run
+
+            async def mixed_audit(stage_self, request, outbox, prompt, **kwargs):
+                await orig_run(stage_self, request, outbox, prompt, **kwargs)
+                if stage_self.role == AUDIT and sum(1 for c in backend.calls if c[0] == AUDIT) == 1:
+                    digest = release_digest(request / "inbox/task")
+                    write_json(outbox / "hack-audit.json", {
+                        "verdict": "fail", "package_sha256": digest,
+                        "findings": [
+                            {**FINDING, "id": "f-v", "owner": "verifier"},
+                            {**FINDING, "id": "f-r", "owner": "reconcile"},
+                        ],
+                    })
+
+            with patch.object(FakeStage, "run", mixed_audit):
+                result, _ = await self.invoke(backend)
+            self.assertEqual(
+                [x[0] for x in backend.calls],
+                [QUALIFY, BUILD, BLIND_SOLVE, RECONCILE, VERIFY, AUDIT, RECONCILE, VERIFY, AUDIT],
+            )
+
+    async def test_t_revise_decoupled_from_inner_limit(self):
+        # 2 BUILD self-revisions + 2 V2->BUILD revisions still succeed within INNER_LIMIT=3.
+        backend = FakeBackend(
+            self,
+            build_statuses=("revise", "revise", "ready", "ready", "ready"),
+            verdicts=("revise", "revise", "pass"),
+            verify_revise_owners=("construction", "construction"),
+        )
+        result, _ = await self.invoke(backend)
+        self.assertEqual(result["status"], "passed")
+        self.assertEqual(sum(x[0] == BUILD for x in backend.calls), 5)
+        self.assertEqual(sum(x[0] == BLIND_SOLVE for x in backend.calls), 3)
+
+    async def test_v3_revise_owned_by_reconcile_retries_v2_in_same_vm(self):
+        backend = FakeBackend(
+            self,
+            verdicts=("revise", "pass"),
+            verify_revise_owners=("reconcile",),
+        )
+        result, _ = await self.invoke(backend)
+        self.assertEqual(result["status"], "passed")
+        self.assertEqual(
+            [x[0] for x in backend.calls],
+            [QUALIFY, BUILD, BLIND_SOLVE, RECONCILE, VERIFY, RECONCILE, VERIFY, AUDIT],
+        )
+        # Same verification VM id across V2 -> V3 -> V2 -> V3!
+        v_vms = {x[1] for x in backend.calls if x[0] in (RECONCILE, VERIFY)}
+        self.assertEqual(len(v_vms), 1)
+
+    async def test_v2_in_place_clarification_propagates_and_v3_cannot_modify_it_or_dockerfile(self):
+        clarified = "Clarified statement with explicit >= 0 boundary from /app/data/input.csv."
+
+        class ReconcileAndV3(FakeStage):
+            async def run(self, request, outbox, prompt, **kwargs):
+                await super().run(request, outbox, prompt, **kwargs)
+                if self.role == RECONCILE:
+                    write_reconcile(outbox, instruction=clarified)
+                elif self.role == VERIFY:
+                    # V3 omits instruction.md, environment/data/, and environment/Dockerfile;
+                    # controller injects all three deterministically.
+                    (outbox / "task/instruction.md").unlink()
+                    (outbox / "task/environment/Dockerfile").unlink()
+                    shutil.rmtree(outbox / "task/environment/data")
+                    write_json(outbox / "release-files.json", {"files": ["task.toml", "tests/test.sh"]})
+
+        backend = FakeBackend(self)
+        orig_verification = backend.verification_session
+
+        @asynccontextmanager
+        async def verification_session(private):
+            async with orig_verification(private) as verification:
+                class Wrapped:
+                    id = verification.id
+                    def stage(self, role, **kwargs):
+                        return ReconcileAndV3(backend, role, verification.id)
+                yield Wrapped()
+
+        backend.verification_session = verification_session
+        result, output = await self.invoke(backend)
+        self.assertEqual(result["status"], "passed")
+        self.assertEqual((output / "task/instruction.md").read_text(encoding="utf-8"), clarified)
+        self.assertTrue((output / "task/environment/Dockerfile").is_file())
+        self.assertIn("COPY data/ /app/data/", (output / "task/environment/Dockerfile").read_text(encoding="utf-8"))
+        self.assertTrue((output / "task/environment/data/input.csv").is_file())
+
+    async def test_v2_refuses_revise_when_any_candidate_is_solvable(self):
+        class StubbornV2(FakeStage):
+            async def run(self, request, outbox, prompt, **kwargs):
+                await super().run(request, outbox, prompt, **kwargs)
+                if self.role == RECONCILE:
+                    write_reconcile(outbox, verdict="revise", assessments=CANDIDATE_ASSESSMENTS)
+
+        backend = FakeBackend(self)
+        orig_verification = backend.verification_session
+
+        @asynccontextmanager
+        async def verification_session(private):
+            async with orig_verification(private) as verification:
+                class Wrapped:
+                    id = verification.id
+                    def stage(self, role, **kwargs):
+                        return StubbornV2(backend, role, verification.id)
+                yield Wrapped()
+
+        def repair(role, outbox, feedback):
+            self.assertEqual(role, RECONCILE)
+            self.assertIn("Cannot return revise or fail", feedback)
+            write_reconcile(outbox, verdict="ready")
+
+        backend.verification_session = verification_session
+        backend.repair_response = repair
+        result, _ = await self.invoke(backend)
+        self.assertEqual(result["status"], "passed")
+        self.assertEqual(len(backend.repairs), 1)
+
+    async def test_construction_reference_reaches_reconcile_but_not_blind_solve_or_audit(self):
+        class ReferenceBuild(FakeStage):
+            async def run(self, request, outbox, prompt, **kwargs):
+                await super().run(request, outbox, prompt, **kwargs)
+                if self.role == BUILD:
+                    private = outbox / "task-external/reference-candidate-1"
+                    private.mkdir(parents=True)
+                    write_json(private / "events.json", {"gold": [3, 8]})
+                    (outbox / "stray.txt").write_text("not part of the draft")
+
+        class ReferenceAuthoring(FakeAuthoring):
+            def stage(self, role, **kwargs):
+                return ReferenceBuild(self.backend, role, self.id)
+
+        backend = FakeBackend(self)
+
+        @asynccontextmanager
+        async def authoring_session(private):
+            async with FakeBackend.authoring_session(backend, private) as session:
+                yield ReferenceAuthoring(backend, session.id)
+
+        def assert_reconcile(request):
+            draft = request / "inbox/draft"
+            self.assertEqual(read_json(draft / "task-external/reference-candidate-1/events.json"), {"gold": [3, 8]})
+            self.assertFalse((draft / "stray.txt").exists())
+            self.assertFalse(any((draft / "candidates").rglob("events.json")))
+
+        backend.authoring_session = authoring_session
+        backend.assertions[RECONCILE] = assert_reconcile
+        backend.assertions[BLIND_SOLVE] = lambda request: self.assertFalse(any((request / "inbox").rglob("events.json")))
+        backend.assertions[AUDIT] = lambda request: self.assertFalse(any((request / "inbox").rglob("events.json")))
+        result, output = await self.invoke(backend)
+        self.assertEqual(result["status"], "passed")
+        self.assertFalse(any((output / "task").rglob("events.json")))
 
     async def test_audit_retry_limit(self):
         backend = FakeBackend(self, verdicts=("pass",) * 3, audits=("fail",) * 3)
@@ -490,15 +789,26 @@ class PipelineTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([record["mean_reward"] for record in seen], [1.0, 1.0])
         self.assertIn("previous-calibrated-task", [x[2] for x in backend.calls if x[0] == BUILD][1])
         self.assertTrue((output / "private/calibration-2/.calibration.complete.json").exists())
-        self.assertEqual([x[0] for x in backend.calls], [QUALIFY, BUILD, VERIFY, AUDIT, BUILD, VERIFY, AUDIT])
+        self.assertEqual(
+            [x[0] for x in backend.calls],
+            [QUALIFY, BUILD, BLIND_SOLVE, RECONCILE, VERIFY, AUDIT,
+             BUILD, BLIND_SOLVE, RECONCILE, VERIFY, AUDIT],
+        )
 
     async def test_three_nested_limits_allow_at_most_twenty_seven_constructions(self):
-        backend = FakeBackend(self, verdicts=("revise", "revise", "pass") * 9,
-                              audits=("fail", "fail", "pass") * 3)
+        backend = FakeBackend(
+            self,
+            verdicts=("revise", "revise", "pass") * 9,
+            verify_revise_owners=("construction", "construction") * 9,
+            audits=("fail", "fail", "pass") * 3,
+            audit_owners=("construction", "construction") * 3,
+        )
         check = AsyncMock(return_value={"verdict": "fail", "mean_reward": 1.0})
         result, _ = await self.invoke(backend, calibrate=check)
         self.assertEqual(result["reason"], "difficulty_attempts_exhausted")
         self.assertEqual(sum(x[0] == BUILD for x in backend.calls), 27)
+        self.assertEqual(sum(x[0] == BLIND_SOLVE for x in backend.calls), 27)
+        self.assertEqual(sum(x[0] == RECONCILE for x in backend.calls), 27)
         self.assertEqual(sum(x[0] == VERIFY for x in backend.calls), 27)
         self.assertEqual(sum(x[0] == AUDIT for x in backend.calls), 9)
         self.assertEqual(check.await_count, 3)
@@ -513,8 +823,146 @@ class PipelineTest(unittest.IsolatedAsyncioTestCase):
         ])
         result, _ = await self.invoke(backend, regression=report)
         self.assertEqual(result["status"], "passed")
-        self.assertEqual(result["outer"], 3)
+        self.assertEqual(result["outer"], 1)
+        self.assertEqual(sum(x[0] == BUILD for x in backend.calls), 1)
+        self.assertEqual(sum(x[0] == VERIFY for x in backend.calls), 3)
         self.assertEqual(sum(x[0] == AUDIT for x in backend.calls), 1)
+
+    async def test_rework_preflight_repairs_missing_case_before_regression(self):
+        backend = FakeBackend(self, verdicts=("pass", "pass"))
+        case_id = "mutation_prior"
+        checked = []
+        regressed = []
+
+        def validate(candidate, response, *, previous):
+            checked.append(list(previous))
+            for cid in previous:
+                if not (response / "fixtures" / cid).is_dir():
+                    raise ArtifactError(f"Missing fixture directory: fixtures/{cid}/")
+
+        async def regress(candidate, response, work_dir, *, previous):
+            regressed.append(list(previous))
+            if not previous:
+                return {
+                    "verdict": "fail", "findings": [{**FINDING, "case_id": case_id}],
+                    "cases": [{"id": case_id, "status": "fail"}],
+                }
+            self.assertTrue((response / "fixtures" / case_id).is_dir())
+            return {"verdict": "pass", "cases": [{"id": case_id, "status": "pass"}]}
+
+        def repair(role, response, feedback):
+            self.assertEqual(role, VERIFY)
+            self.assertIn(f"Missing fixture directory: fixtures/{case_id}/", feedback)
+            (response / "fixtures" / case_id).mkdir(parents=True)
+
+        backend.repair_response = repair
+        result, _ = await self.invoke(backend, validate_regression=validate, regression=regress)
+        self.assertEqual(result["status"], "passed")
+        self.assertEqual(checked, [[], [case_id], [case_id]])
+        self.assertEqual(regressed, [[], [case_id]])
+        self.assertEqual(len(backend.repairs), 1)
+
+    async def test_superseded_mutation_and_candidate_switch_unblock_audit(self):
+        # Round 1 selects candidate-2 and fails mutation_old and duplicate_answer.
+        # Round 2 selects candidate-0; superseded/candidate-specific cases do not block AUDIT,
+        # while AUDIT still must resolve the prior finding IDs in resolved_findings.
+        seen_validate, seen_regress = [], []
+
+        backend = FakeBackend(self, verdicts=("pass", "pass"), audits=("pass",))
+
+        def validate(candidate, response, *, previous):
+            seen_validate.append(list(previous))
+
+        async def regress(candidate, response, work_dir, *, previous):
+            seen_regress.append(list(previous))
+            if len(seen_regress) == 1:
+                return {
+                    "verdict": "fail",
+                    "findings": [
+                        {**FINDING, "id": "gate-mut-old", "case_id": "mutation_old"},
+                    ],
+                    "cases": [
+                        {"id": "oracle", "status": "pass"},
+                        {"id": "mutation_old", "status": "fail"},
+                    ],
+                }
+            return {
+                "verdict": "pass",
+                "superseded_cases": ["mutation_old"],
+                "cases": [{"id": "oracle", "status": "pass"}],
+            }
+
+        result, _ = await self.invoke(backend, validate_regression=validate, regression=regress)
+        self.assertEqual(result["status"], "passed")
+        self.assertEqual(result["outer"], 1)
+        self.assertEqual(sum(x[0] == BUILD for x in backend.calls), 1)
+        self.assertEqual(seen_validate, [[], ["mutation_old"]])
+        self.assertEqual(seen_regress, [[], ["mutation_old"]])
+        self.assertEqual(sum(x[0] == AUDIT for x in backend.calls), 1)
+
+    async def test_superseded_component_report_does_not_keep_retests_failing(self):
+        backend = FakeBackend(self, verdicts=("pass", "pass"), audits=("pass",))
+        report = AsyncMock(side_effect=[
+            {"verdict": "fail",
+             "findings": [{**FINDING, "id": "gate-mut-old_comp", "case_id": "mutation_old_comp"}],
+             "cases": [{"id": "oracle", "status": "pass"}, {"id": "mutation_old_comp", "status": "fail"}]},
+            {"verdict": "pass",
+             "superseded_cases": ["mutation_old_comp"],
+             "cases": [{"id": "oracle", "status": "pass"}, {"id": "mutation_new_comp", "status": "pass"}]},
+        ])
+        result, _ = await self.invoke(backend, regression=report)
+        self.assertEqual(result["status"], "passed")
+        self.assertEqual(result["outer"], 1)
+        self.assertEqual(sum(x[0] == BUILD for x in backend.calls), 1)
+        self.assertEqual(sum(x[0] == AUDIT for x in backend.calls), 1)
+
+    async def test_clean_room_gate_retries_verifier_before_escalating_to_outer(self):
+        backend = FakeBackend(self, verdicts=("pass",) * 4, audits=("pass",))
+        fail_report = {
+            "verdict": "fail",
+            "findings": [{**FINDING, "id": "gate-component-mutation", "rule": "gate-component-mutation",
+                          "case_id": "mutation_science"}],
+            "cases": [{"id": "oracle", "status": "pass"}, {"id": "mutation_science", "status": "fail"}],
+        }
+        pass_report = {
+            "verdict": "pass",
+            "cases": [{"id": "oracle", "status": "pass"}, {"id": "mutation_science", "status": "pass"}],
+        }
+        report = AsyncMock(side_effect=[fail_report, fail_report, fail_report, pass_report])
+        result, _ = await self.invoke(backend, regression=report)
+        self.assertEqual(result["status"], "passed")
+        self.assertEqual(result["outer"], 2)
+        self.assertEqual(sum(x[0] == BUILD for x in backend.calls), 2)
+        self.assertEqual(sum(x[0] == VERIFY for x in backend.calls), 4)
+        self.assertEqual(sum(x[0] == AUDIT for x in backend.calls), 1)
+
+    async def test_resolved_machine_gate_findings_are_pruned_before_audit(self):
+        audit_inboxes = []
+        backend = FakeBackend(self, verdicts=("pass", "pass"), audits=("pass",))
+        backend.assertions[AUDIT] = lambda req: audit_inboxes.append(
+            sorted(p.name for p in (req / "inbox").iterdir())
+        )
+        report = AsyncMock(side_effect=[
+            {
+                "verdict": "fail",
+                "findings": [
+                    {**FINDING, "id": "gate-component-mutation", "rule": "gate-component-mutation",
+                     "case_id": "mutation_science"},
+                    {**FINDING, "id": "gate-oracle-reward", "rule": "gate-oracle-reward",
+                     "case_id": "oracle"},
+                ],
+                "cases": [{"id": "oracle", "status": "fail"}, {"id": "mutation_science", "status": "fail"}],
+            },
+            {
+                "verdict": "pass",
+                "cases": [{"id": "oracle", "status": "pass"}, {"id": "mutation_science", "status": "pass"}],
+            },
+        ])
+        result, _ = await self.invoke(backend, regression=report)
+        self.assertEqual(result["status"], "passed")
+        self.assertEqual(result["outer"], 1)
+        self.assertEqual(len(audit_inboxes), 1)
+        self.assertNotIn("audit-feedback.json", audit_inboxes[0])
 
     async def test_audit_pass_cannot_ignore_an_outstanding_finding(self):
         class ForgetfulAudit(FakeStage):
@@ -562,17 +1010,72 @@ class PipelineTest(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertEqual(result["reason"], "stage_artifact_repair_exhausted")
                     self.assertEqual(result["phase"], AUDIT)
-                    self.assertEqual(result["artifact_repairs"], 2)
-                    self.assertEqual([x[:2] for x in backend.repairs], [backend.calls[-1][:2]] * 2)
-                self.assertEqual([x[0] for x in backend.calls], [QUALIFY, BUILD, VERIFY, AUDIT])
+                    self.assertEqual(result["artifact_repairs"], ARTIFACT_REPAIR_LIMIT)
+                    self.assertEqual([x[:2] for x in backend.repairs], [backend.calls[-1][:2]] * ARTIFACT_REPAIR_LIMIT)
+                self.assertEqual([x[0] for x in backend.calls], [QUALIFY, BUILD, BLIND_SOLVE, RECONCILE, VERIFY, AUDIT])
                 self.assertFalse((output / "task").exists())
                 self.assertFalse((output / "private/round-1/.audit.complete.json").exists())
-                self.assertEqual(sum(1 for path in (output / "private").rglob("response")), 4)
+                self.assertEqual(sum(1 for path in (output / "private").rglob("response")), 6)
+
+    async def test_verifier_aggregates_multiple_static_validation_errors(self):
+        class BrokenVerifier(FakeStage):
+            async def run(self, request, outbox, prompt, **kwargs):
+                await super().run(request, outbox, prompt, **kwargs)
+                if self.role == VERIFY:
+                    write_json(outbox / "verification.json", {"verdict": "pass"})
+                    (outbox / "scoring-plan.json").unlink()
+
+        backend = FakeBackend(self)
+        seen_feedback = []
+
+        def repair(role, outbox, feedback):
+            seen_feedback.append(feedback)
+            write_json(outbox / "verification.json", {"verdict": "pass", "cases": REGRESSIONS})
+            write_json(outbox / "scoring-plan.json", {"components": [{"id": "science", "weight": 1.0}]})
+
+        @asynccontextmanager
+        async def verification_session(private):
+            async with FakeBackend.verification_session(backend, private) as verification:
+                class Wrapped:
+                    id = verification.id
+                    def stage(self, role, **kwargs):
+                        return BrokenVerifier(backend, role, verification.id)
+                yield Wrapped()
+
+        backend.verification_session = verification_session
+        backend.repair_response = repair
+
+        lint_calls = 0
+
+        async def lint(candidate):
+            nonlocal lint_calls
+            lint_calls += 1
+            if lint_calls == 1:
+                raise ArtifactError("Harbor lint fixture issue")
+
+        validate_calls = 0
+
+        def validate_regression(candidate, response, previous=()):
+            nonlocal validate_calls
+            validate_calls += 1
+            if validate_calls == 1:
+                raise ArtifactError("outbox/fixtures/ contains unexpected entries (extra_case)")
+
+        result, _ = await self.invoke(
+            backend, lint=lint, validate_regression=validate_regression,
+        )
+        self.assertEqual(result["reason"], "audit_passed")
+        self.assertEqual(len(seen_feedback), 1)
+        self.assertIn("Multiple verifier validation errors:", seen_feedback[0])
+        self.assertIn("Missing scoring regression cases", seen_feedback[0])
+        self.assertIn("scoring-plan.json", seen_feedback[0])
+        self.assertIn("Harbor lint fixture issue", seen_feedback[0])
+        self.assertIn("extra_case", seen_feedback[0])
 
     async def test_explicit_failure_is_terminal_without_repair(self):
         for role, options, reason, calls in (
             (BUILD, {"build_statuses": ("fail",)}, "construction_failed", [QUALIFY, BUILD]),
-            (VERIFY, {"verdicts": ("fail",)}, "verifier_failed", [QUALIFY, BUILD, VERIFY]),
+            (VERIFY, {"verdicts": ("fail",)}, "verifier_failed", [QUALIFY, BUILD, BLIND_SOLVE, RECONCILE, VERIFY]),
         ):
             with self.subTest(role=role):
                 backend = FakeBackend(self, **options)
@@ -605,7 +1108,7 @@ class PipelineTest(unittest.IsolatedAsyncioTestCase):
         backend = FakeBackend(self, build_statuses=("revise", "ready"))
         result, _ = await self.invoke(backend)
         self.assertEqual(result["reason"], "audit_passed")
-        self.assertEqual([call[0] for call in backend.calls], [QUALIFY, BUILD, BUILD, VERIFY, AUDIT])
+        self.assertEqual([call[0] for call in backend.calls], [QUALIFY, BUILD, BUILD, BLIND_SOLVE, RECONCILE, VERIFY, AUDIT])
         self.assertIn("feedback.json", backend.calls[2][2])
         self.assertFalse(backend.repairs)
 
@@ -613,10 +1116,10 @@ class PipelineTest(unittest.IsolatedAsyncioTestCase):
         backend = FakeBackend(self, verifier_mode="shared")
         result, output = await self.invoke(backend)
         self.assertEqual(result["reason"], "stage_artifact_repair_exhausted")
-        self.assertEqual([x[:2] for x in backend.repairs], [backend.calls[-1][:2]] * 2)
+        self.assertEqual([x[:2] for x in backend.repairs], [backend.calls[-1][:2]] * ARTIFACT_REPAIR_LIMIT)
         self.assertFalse((output / "private/round-1/attempt-1/.verifier.complete.json").exists())
         self.assertTrue(all(x[0] != AUDIT for x in backend.calls))
-        self.assertEqual(len({x[1] for x in backend.calls}), 2)
+        self.assertEqual(len({x[1] for x in backend.calls}), 3)
 
     async def test_renamed_transcript_never_reaches_audit(self):
         class LeakyStage(FakeStage):
@@ -635,8 +1138,12 @@ class PipelineTest(unittest.IsolatedAsyncioTestCase):
 
         @asynccontextmanager
         async def verification_session(private):
-            async with backend.session(VERIFY, private) as stage:
-                yield LeakyStage(backend, VERIFY, stage.id)
+            async with FakeBackend.verification_session(backend, private) as verification:
+                class Wrapped:
+                    id = verification.id
+                    def stage(self, role, **kwargs):
+                        return LeakyStage(backend, role, verification.id)
+                yield Wrapped()
 
         backend.verification_session = verification_session
         result, _ = await self.invoke(backend)
@@ -658,16 +1165,44 @@ class PipelineTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(target.exists())
         sandbox.run.assert_not_awaited()
 
-    async def test_missing_private_skills_fails_before_creating_run(self):
+
+class CandidateSelectionTest(unittest.TestCase):
+    def test_all_candidates_must_meet_the_expert_minimum(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        backend = FakeBackend(self)
-        runner = Pipeline(backend, AsyncMock(), skills_dir=root / "missing")
-        with self.assertRaisesRegex(ArtifactError, "Supply an authorized skills directory"):
-            await runner.run(
-                capability="x5-1", paper=root / "paper", paper_id="fixture", run_dir=root / "run",
-            )
-        self.assertFalse((root / "run").exists())
-        self.assertEqual(backend.opened, [])
+        construction(root)
+        record = read_json(root / "construction.json")
+        self.assertEqual(len(validate_candidates(root, record)), CANDIDATE_COUNT)
+        # "medium" with expert_minutes >= 20 is accepted
+        record["candidates"][0].update(difficulty="medium", expert_minutes=20)
+        self.assertEqual(len(validate_candidates(root, record)), CANDIDATE_COUNT)
+        # Below 20 expert minutes is rejected
+        record["candidates"][0].update(expert_minutes=19)
+        with self.assertRaisesRegex(ArtifactError, "candidate-0.*expert_minutes >= 20"):
+            validate_candidates(root, record)
+        # "easy" difficulty is still rejected
+        record["candidates"][0].update(difficulty="easy", expert_minutes=20)
+        with self.assertRaisesRegex(ArtifactError, "candidate-0.*difficulty in"):
+            validate_candidates(root, record)
+
+    def test_pass_selects_the_hardest_solvable_candidate_after_full_assessment(self):
+        rows = [row.copy() for row in CANDIDATE_ASSESSMENTS]
+        candidates = {row["id"] for row in rows}
+        record = {"verdict": "ready", "candidate_assessments": rows, "selected_candidate_id": "candidate-1"}
+        self.assertEqual(validate_assessments(record, candidates), "candidate-1")
+        record["selected_candidate_id"] = "candidate-0"
+        with self.assertRaisesRegex(ArtifactError, "highest difficulty_score among solvable"):
+            validate_assessments(record, candidates)
+        rows.pop()
+        with self.assertRaisesRegex(ArtifactError, f"cover all {CANDIDATE_COUNT}"):
+            validate_assessments(record, candidates)
+
+        rows = [
+            {**row, "solvable": row["id"] == "candidate-0",
+             "difficulty_score": 1 if row["id"] == "candidate-0" else 10}
+            for row in CANDIDATE_ASSESSMENTS
+        ]
+        record.update(candidate_assessments=rows, selected_candidate_id="candidate-0")
+        self.assertEqual(validate_assessments(record, candidates), "candidate-0")
 
 
 class RegressionEvidenceTest(unittest.TestCase):
@@ -688,30 +1223,37 @@ class RegressionEvidenceTest(unittest.TestCase):
 
 class LayoutAndTransferTest(unittest.TestCase):
     def test_stage_installs_one_skill_and_all_relative_references(self):
-        root = use_test_skills(self, CAPABILITIES)
+        skills_root = use_test_skills(self, CAPABILITIES)
+        self.assertEqual(len(list(skills_root.rglob("SKILL.md"))), 36)
         for capability in CAPABILITIES:
-            for role in (QUALIFY, BUILD, VERIFY, AUDIT):
+            for role in (QUALIFY, BUILD, BLIND_SOLVE, RECONCILE, VERIFY, AUDIT):
                 with self.subTest(capability=capability, role=role), tempfile.TemporaryDirectory() as td:
                     target = Path(td)
                     name = stage_files(capability, role, target)
                     skills = target / ".claude/skills"
-                    paths = list(skills.rglob("SKILL.md"))
-                    self.assertEqual(paths, [skills / name / "SKILL.md"])
+                    paths = list(skills.rglob("SKILL.md")) if skills.exists() else []
+                    if role == BLIND_SOLVE:
+                        self.assertEqual(paths, [])
+                    elif role == RECONCILE:
+                        self.assertEqual(paths, [])
+                        self.assertEqual(len(list((skills / "references").glob("*.md"))), 2)
+                    else:
+                        self.assertEqual(paths, [skills / name / "SKILL.md"])
+                        self.assertEqual(len(list((skills / "references").glob("*.md"))), 2)
+                        text = paths[0].read_text()
+                        self.assertTrue(text.startswith(f"---\nname: {name}\ndescription:"))
+                        for link in re.findall(r"\]\(([^)#]+\.md)(?:#[^)]*)?\)", text):
+                            if "://" not in link:
+                                self.assertTrue((paths[0].parent / link).is_file(), link)
+                    self.assertFalse((target / ".claude/workflows/x5-verifier-blind-solve.js").exists())
+                    self.assertFalse((target / ".claude/agents/x5-blind-solver.md").exists())
                     self.assertTrue(
                         (target / ".claude/workflows/x5-release-review.js").exists() == (role == AUDIT)
                     )
                     self.assertTrue(
                         (target / ".claude/agents/x5-release-inspector.md").exists() == (role == AUDIT)
                     )
-                    self.assertEqual(list((skills / "references").glob("*.md")),
-                                     [skills / "references/example.md"])
                     self.assertFalse((target / "task-cases").exists())
-                    text = paths[0].read_text()
-                    self.assertEqual(text, (root / capability / name / "SKILL.md").read_text())
-                    self.assertTrue(text.startswith(f"---\nname: {name}\ndescription:"))
-                    for link in re.findall(r"\]\(([^)#]+\.md)(?:#[^)]*)?\)", text):
-                        if "://" not in link:
-                            self.assertTrue((paths[0].parent / link).is_file(), link)
 
     def test_release_review_splits_subagents_and_caps_their_output(self):
         text = (AUDIT_ASSETS / "workflows/x5-release-review.js").read_text()
@@ -721,6 +1263,22 @@ class LayoutAndTransferTest(unittest.TestCase):
         self.assertIn("under 180 words", text)
         self.assertIn("Do not write a verdict", text)
         self.assertNotIn("record blocked", text)
+
+    def test_missing_private_skills_fails_before_creating_run(self):
+        import asyncio
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        paper = root / "paper"
+        paper.mkdir()
+        (paper / "paper.txt").write_text("fixture")
+        backend = FakeBackend(self)
+        runner = Pipeline(backend, AsyncMock(), skills_dir=root / "missing")
+        with self.assertRaisesRegex(ArtifactError, "Supply an authorized skills directory"):
+            asyncio.run(runner.run(
+                capability="x5-1", paper=paper, paper_id="fixture", run_dir=root / "run",
+            ))
+        self.assertFalse((root / "run").exists())
+        self.assertEqual(backend.opened, [])
 
     def test_transfer_refuses_non_regular_or_invalid_entries(self):
         with tempfile.TemporaryDirectory() as td:

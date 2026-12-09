@@ -12,9 +12,10 @@ from unittest.mock import AsyncMock, patch
 
 from pipeline_runner.__main__ import ingest_paper
 from pipeline_runner.backends.paper_ingest import (
-    MOUNT_DIR, PaperIngest, nfs_tree_digest,
+    MOUNT_DIR, PaperIngest, _upload_file, nfs_tree_digest,
 )
-from pipeline_runner.backends.paper_nfs import NFS_SERVER, PAPER_NAMESPACE, PaperNFS
+from pipeline_runner.backends.paper_nfs import PAPER_NAMESPACE, PaperNFS
+from pipeline_runner.backends.scratch_nfs import NFS_SERVER
 from pipeline_runner.packaging.artifacts import ArtifactError, release_digest, tree_files
 
 
@@ -182,6 +183,21 @@ class PaperIngestTest(unittest.IsolatedAsyncioTestCase):
                 await ingest.store(empty, "paper-one")
 
 
+    async def test_large_file_is_split_before_upload(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / "source.bin"
+            payload = b"0123456789abcdefghij"
+            source.write_bytes(payload)
+            sandbox = FakeUploadSandbox(root)
+            with patch("pipeline_runner.backends.paper_ingest.UPLOAD_CHUNK", 8):
+                await _upload_file(sandbox, source, f"{MOUNT_DIR}/uploaded.bin")
+            self.assertEqual((root / "uploaded.bin").read_bytes(), payload)
+            self.assertEqual(
+                [path.name for path in root.iterdir() if ".x5-part-" in path.name], []
+            )
+
+
 class IngestCLITest(unittest.TestCase):
     def test_entry_point_prints_the_reference_contract(self):
         reference = PaperNFS(
@@ -189,12 +205,11 @@ class IngestCLITest(unittest.TestCase):
             digest="a" * 64, verify=True,
         )
         out = io.StringIO()
-        with (
-            patch.dict("os.environ", {"E2B_API_KEY": "test"}),
-            patch("pipeline_runner.__main__.require_nfs_config"),
-            patch("pipeline_runner.__main__.PaperIngest") as uploader,
-            redirect_stdout(out),
-        ):
+        with patch.dict("os.environ", {"E2B_API_KEY": "test"}), patch(
+            "pipeline_runner.__main__.require_nfs_config",
+        ), patch(
+            "pipeline_runner.__main__.PaperIngest",
+        ) as uploader, redirect_stdout(out):
             uploader.return_value.store = AsyncMock(return_value=reference)
             self.assertEqual(
                 ingest_paper(["--paper-dir", "/tmp/paper", "--paper-id", "paper-one",

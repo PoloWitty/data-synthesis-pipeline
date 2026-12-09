@@ -9,7 +9,7 @@ The calibration is deliberately separate from the authoring and audit VMs:
   (``verifier/reward.txt``), cross-checked
   against Harbor's authenticated ``reward_valid`` result.  A verifier's stdout,
   a bare ``PASS`` line, or a lenient ``reward=...`` prefix is never a fallback;
-* all five rewards must be valid and their mean must be in [0.1, 0.9].
+* all five rewards must be valid and their mean must be in [0.3, 0.8] inclusive.
 
 Dockerfile COPY/ADD resolution is delegated to the shared
 ``pipeline_runner.packaging.build_templates.read_template`` gate.  The rollout
@@ -30,11 +30,13 @@ packaged solution.
 
 The returned report (and ``compact_feedback``) is bound to
 ``release_digest(candidate)``.  Its stable fields are: ``schema_version``,
-``kind``, ``verdict`` (``pass``/``fail``), ``reason``, ``failure_kind``
-(``task`` or null; infrastructure raises), ``package_sha256``, ``model``,
-``samples``, ``band``, ``reward_spec``, ``valid_rewards``, ``rewards``,
-``mean_reward``/``reward`` (only when all five are valid), ``partial_mean_reward``,
-``in_band``, ``findings`` (``id``/``issue``/``evidence``/``action``), ``trials``
+``kind``, ``verdict`` (``pass``/``fail``), ``reason``,
+``failure_kind`` (``task`` or null; infrastructure raises), ``package_sha256``,
+``model``, ``samples``, ``band``, ``reward_spec``,
+``valid_rewards``, ``all_valid``, ``rewards``, ``mean_reward``/``reward`` (only
+when all five are valid), ``partial_mean_reward``, ``max_reward``,
+``in_band``, ``findings``
+(``id``/``issue``/``evidence``/``action``), ``trials``
 (per-trial validity, timeout, phase, exception type, reward source), ``template``,
 ``job``, ``diagnostics`` and a short ``feedback`` string.
 """
@@ -56,20 +58,26 @@ import tomllib
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from datetime import datetime, timezone
+from fractions import Fraction
 from pathlib import Path, PurePosixPath
 from typing import Any
 from uuid import uuid4
 
 from ..packaging.artifacts import ArtifactError, release_digest, tree_files
 from ..packaging.build_templates import Copy, Template, materialize, read_template
+from ..runtime import AGENT_CPUS, AGENT_MEMORY_MB, AGENT_STORAGE_MB
 from ..runtime.checkpoints import atomic_json
 from ..runtime.failures import InfrastructureFailure
 from .egress import ModelEndpoint
 from .model_pricing import managed_settings
 
 SAMPLES = 5
-BAND_MIN = 0.1
-BAND_MAX = 0.9
+BAND_MIN = 0.3
+BAND_MAX = 0.8
+# Gate on the decimal value represented by each authenticated float, so a mean
+# just outside an endpoint still fails instead of being rescued by display rounding.
+BAND_MIN_EXACT = Fraction(str(BAND_MIN))
+BAND_MAX_EXACT = Fraction(str(BAND_MAX))
 REPORT_SCHEMA = 1
 MAX_HARBOR_JSON = 4 * 1024 * 1024
 MAX_REWARD_BYTES = 4096
@@ -418,21 +426,133 @@ def _workdir(value: str, current: str) -> str:
     return item
 
 
+_LOG_SECRET = re.compile(
+    r"\b(?:ANTHROPIC_(?:API_KEY|AUTH_TOKEN)|OPENAI_API_KEY|E2B_API_KEY|"
+    r"AWS_(?:ACCESS_KEY_ID|SECRET_ACCESS_KEY)|GOOGLE_APPLICATION_CREDENTIALS|"
+    r"CLAUDE_CODE_OAUTH_TOKEN|HARBOR_(?:API_KEY|TOKEN))\b|sk-[A-Za-z0-9_-]{12,}"
+)
+
+
+def _split_shell_segments(command: str) -> list[tuple[str, str]]:
+    """Split a shell line at unquoted top-level command operators while preserving delimiters."""
+    parts = []
+    start = index = depth = 0
+    quote = None
+    backtick = False
+    length = len(command)
+    while index < length:
+        ch = command[index]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            index += 1
+            continue
+        if quote == '"':
+            if ch == "\\" and index + 1 < length:
+                index += 2
+                continue
+            if ch == '"':
+                quote = None
+            index += 1
+            continue
+        if ch == "\\" and index + 1 < length:
+            index += 2
+            continue
+        if ch == "`":
+            backtick = not backtick
+            index += 1
+            continue
+        if backtick:
+            index += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            index += 1
+            continue
+        if ch in "({":
+            depth += 1
+            index += 1
+            continue
+        if ch in ")}" and depth > 0:
+            depth -= 1
+            index += 1
+            continue
+        if depth == 0:
+            if command.startswith(("&&", "||"), index):
+                parts.append((command[start:index], command[index:index + 2]))
+                index += 2
+                start = index
+                continue
+            if ch in (";", "\n") or (ch == "&" and (index == 0 or command[index - 1] not in (">", "<"))):
+                parts.append((command[start:index], ch))
+                index += 1
+                start = index
+                continue
+        index += 1
+    parts.append((command[start:], ""))
+    return parts
+
+
+def _guard_single_account(segment: str) -> str | None:
+    stripped = segment.strip()
+    if not stripped:
+        return None
+    for pattern, probe in (
+        (r"^(sudo\s+)?(useradd|adduser)\b(.*)$", "id -u agent >/dev/null 2>&1"),
+        (r"^(sudo\s+)?(groupadd|addgroup)\b(.*)$", "getent group agent >/dev/null 2>&1"),
+    ):
+        match = re.match(pattern, stripped)
+        if not match:
+            continue
+        try:
+            rest = shlex.split(match.group(3)) if match.group(3).strip() else []
+        except ValueError:
+            rest = match.group(3).split()
+        target = next((part for part in reversed(rest) if not part.startswith("-")), "")
+        if target == "agent":
+            return f"{probe} || {stripped}"
+    return None
+
+
 def _guarded_account_command(command: str) -> str:
     """Keep account creation but make it idempotent on the prepared base image."""
-    match = re.match(r"^(sudo\s+)?(useradd|adduser)\b(.*)$", command)
-    if match:
-        rest = shlex.split(match.group(3)) if match.group(3).strip() else []
-        target = next((part for part in reversed(rest) if not part.startswith("-")), "")
-        if target == "agent":
-            return f"id -u agent >/dev/null 2>&1 || {command}"
-    match = re.match(r"^(sudo\s+)?(groupadd|addgroup)\b(.*)$", command)
-    if match:
-        rest = shlex.split(match.group(3)) if match.group(3).strip() else []
-        target = next((part for part in reversed(rest) if not part.startswith("-")), "")
-        if target == "agent":
-            return f"getent group agent >/dev/null 2>&1 || {command}"
-    return command
+    parts = _split_shell_segments(command)
+    if len(parts) == 1 and not parts[0][1]:
+        guarded = _guard_single_account(command)
+        return guarded if guarded is not None else command
+    rebuilt = []
+    prev_op = ""
+    prev_seg = ""
+    for segment, op in parts:
+        already_guarded = (
+            prev_op == "||" and ("id -u agent" in prev_seg or "getent group agent" in prev_seg)
+        )
+        guarded = None if already_guarded else _guard_single_account(segment)
+        if guarded is not None:
+            lead = segment[: len(segment) - len(segment.lstrip())]
+            trail = segment[len(segment.rstrip()) :]
+            rebuilt.append(f"{lead}({guarded}){trail}{op}")
+        else:
+            rebuilt.append(f"{segment}{op}")
+        prev_op, prev_seg = op, segment
+    return "".join(rebuilt)
+
+
+def _build_error_detail(lines: list[str], exc: Exception) -> str:
+    picked = []
+    for raw in reversed(lines[-40:]):
+        clean = " ".join(raw.split())
+        if not clean or _LOG_SECRET.search(clean):
+            continue
+        lower = clean.lower()
+        if "[error]" in lower or "[stderr]" in lower or "exit status" in lower:
+            picked.append(clean)
+        if len(picked) >= 2:
+            break
+    snippet = " | ".join(reversed(picked)) if picked else " ".join(str(exc).split())
+    if _LOG_SECRET.search(snippet):
+        snippet = "build failed (redacted)"
+    return f"build error type={type(exc).__name__}; detail={snippet[:240]}; see calibration/template.log"
 
 
 def _rewrite_run(command: str) -> str:
@@ -601,7 +721,7 @@ def inspect_task(candidate: Path, *,
                 "calibration-task-contract",
                 "Only medium and hard candidates are eligible for rollout calibration",
                 f"difficulty={difficulty!r}",
-                "Calibrate the selected medium/hard candidate; easy drafts are generation-only.",
+                "Calibrate the selected candidate.",
             )],
         )
     if not isinstance(environment, dict):
@@ -697,20 +817,15 @@ def plan_template(candidate: Path, config: dict, shared: Template | None = None)
     for copy in shared.copies:
         copies_by_line.setdefault(copy.line, []).append(copy)
     environment = config.get("environment") or {}
-    cpus = environment.get("cpus", 2)
-    memory_mb = environment.get("memory_mb", 2048)
-    if not _number(cpus) or cpus <= 0:
-        cpus = 2
-    if not _number(memory_mb) or memory_mb < 512:
-        memory_mb = 2048
     plan = {
         "steps": [],
         "env": {},
         "workdir": shared.workdir,
         "user": None,
-        "cpus": max(1, int(cpus)),
-        "memory_mb": max(512, int(memory_mb)),
     }
+    for key, minimum in (("cpus", AGENT_CPUS), ("memory_mb", AGENT_MEMORY_MB), ("storage_mb", AGENT_STORAGE_MB)):
+        requested = environment.get(key)
+        plan[key] = max(minimum, int(requested)) if _number(requested) else minimum
     args: dict[str, str] = {}
     user = "root"
     workdir = "/"
@@ -1289,12 +1404,14 @@ def _base_report(digest: str, model: str) -> dict:
             "source": "verifier/reward.txt",
             "numeric": True,
             "range": [0.0, 1.0],
+            "mean_band": [BAND_MIN, BAND_MAX],
         },
         "valid_rewards": 0,
         "all_valid": False,
         "rewards": [],
         "mean_reward": None,
         "partial_mean_reward": None,
+        "max_reward": None,
         "reward": None,
         "in_band": None,
         "findings": [],
@@ -1307,14 +1424,25 @@ def _base_report(digest: str, model: str) -> dict:
     }
 
 
-def _summarize(rows: list[dict]) -> tuple[list[float], float | None, float | None, bool, bool | None]:
+def _exact_mean(rewards: list[float]) -> Fraction:
+    """Exact mean of authenticated reward values as decimal fractions."""
+    return sum((Fraction(str(value)) for value in rewards), Fraction(0)) / len(rewards)
+
+
+def _summarize(rows: list[dict]) -> tuple[
+    list[float], float | None, float | None, bool, bool | None, Fraction | None,
+]:
     rewards = [row["reward"] for row in rows if row["valid"]]
     partial = round(math.fsum(rewards) / len(rewards), 6) if rewards else None
     all_valid = len(rows) == SAMPLES and len(rewards) == SAMPLES
-    raw_mean = math.fsum(rewards) / len(rewards) if all_valid else None
-    mean = round(raw_mean, 9) if raw_mean is not None else None
-    in_band = raw_mean is not None and BAND_MIN <= raw_mean <= BAND_MAX
-    return rewards, mean, partial, all_valid, in_band
+    exact_mean = _exact_mean(rewards) if all_valid else None
+    # Keep the displayed mean rounded, but gate on the exact decimal mean so
+    # 0.2999999999 and 0.8000000001 stay outside their endpoints.
+    mean = round(float(exact_mean), 9) if exact_mean is not None else None
+    in_band = (
+        exact_mean is not None and BAND_MIN_EXACT <= exact_mean <= BAND_MAX_EXACT
+    )
+    return rewards, mean, partial, all_valid, in_band, exact_mean
 
 
 def _feedback(report: dict) -> str:
@@ -1344,7 +1472,7 @@ def compact_feedback(report: dict) -> dict:
     }
     safe_template = {
         key: template[key] for key in (
-            "id", "name", "source", "seconds", "cpus", "memory_mb", "workdir", "user",
+            "id", "name", "source", "seconds", "cpus", "memory_mb", "storage_mb", "workdir", "user",
             "pool", "status", "error_type",
         ) if key in template
     }
@@ -1361,8 +1489,12 @@ def compact_feedback(report: dict) -> dict:
         "reward_spec": report.get("reward_spec"),
         "samples": report.get("samples", SAMPLES),
         "valid_rewards": report.get("valid_rewards", 0),
+        "all_valid": report.get("all_valid"),
         "rewards": report.get("rewards", []),
         "mean_reward": report.get("mean_reward"),
+        "partial_mean_reward": report.get("partial_mean_reward"),
+        "max_reward": report.get("max_reward"),
+        "in_band": report.get("in_band"),
         "reward": report.get("reward"),
         "trials": [
             {
@@ -1515,7 +1647,8 @@ class RolloutCalibrator:
             _write_infrastructure(calibration_dir, failure, template_info)
             raise failure
 
-        rewards, mean, partial, all_valid, in_band = _summarize(rows)
+        rewards, mean, partial, all_valid, in_band, exact_mean = _summarize(rows)
+        max_reward = max(rewards) if rewards else None
         report = _base_report(digest, self.model)
         report.update({
             "valid_rewards": len(rewards),
@@ -1523,6 +1656,7 @@ class RolloutCalibrator:
             "rewards": rewards,
             "mean_reward": mean,
             "partial_mean_reward": partial,
+            "max_reward": max_reward,
             "reward": mean,
             "in_band": in_band,
             "trials": rows,
@@ -1538,12 +1672,12 @@ class RolloutCalibrator:
                 "findings": [_invalid_rewards_finding(rows)],
             })
         elif not in_band:
-            above = mean > BAND_MAX
+            above = exact_mean > BAND_MAX_EXACT
             report.update({
                 "verdict": "fail",
                 "reason": "mean_above_band" if above else "mean_below_band",
                 "failure_kind": "task",
-                "findings": [_band_finding(rewards, mean, above)],
+                "findings": [_band_finding(rewards, exact_mean, above)],
             })
         else:
             report.update({
@@ -1617,6 +1751,7 @@ class RolloutCalibrator:
                             name=f"x5-c-{digest[:10]}",
                             cpu_count=plan["cpus"],
                             memory_mb=plan["memory_mb"],
+                            min_free_disk_mb=plan["storage_mb"],
                             on_build_logs=on_log,
                             **build_options,
                         ),
@@ -1639,7 +1774,7 @@ class RolloutCalibrator:
                     [_finding(
                         "calibration-template-material",
                         "The task environment failed to build in the E2B rollout template",
-                        f"build error type={type(exc).__name__}; see calibration/template.log",
+                        _build_error_detail(lines, exc),
                         "Repair the failing COPY/RUN step or local dependency, then re-audit and re-calibrate.",
                     )],
                     template={"status": "failed", "error_type": type(exc).__name__, "digest": digest},
@@ -1673,6 +1808,7 @@ class RolloutCalibrator:
             "seconds": round(time.time() - started, 1),
             "cpus": plan["cpus"],
             "memory_mb": plan["memory_mb"],
+            "storage_mb": plan["storage_mb"],
             "workdir": plan["workdir"],
             "user": plan["user"],
             "pool": self.pool,
@@ -1891,12 +2027,20 @@ def _invalid_rewards_finding(rows: list[dict]) -> dict:
     )
 
 
-def _band_finding(rewards: list[float], mean: float, above: bool) -> dict:
+def _exact_mean_text(exact_mean: Fraction | None) -> str:
+    if exact_mean is None:
+        return "-"
+    shown = repr(float(exact_mean))
+    return shown if Fraction(shown) == exact_mean else f"{shown} (exact {exact_mean})"
+
+
+def _band_finding(rewards: list[float], exact_mean: Fraction | None, above: bool) -> dict:
+    mean_text = _exact_mean_text(exact_mean)
     if above:
         return _finding(
             "calibration-mean-above-band",
-            f"Calibration mean {mean:.6g} is above the {BAND_MAX} ceiling (the solver was not challenged)",
-            f"rewards={', '.join(_fmt(value) for value in rewards)}; mean={mean:.6g}; band=[{BAND_MIN}, {BAND_MAX}]",
+            f"Calibration mean {mean_text} is above the {BAND_MAX} ceiling (the solver was not challenged)",
+            f"rewards={', '.join(_fmt(value) for value in rewards)}; mean={mean_text}; band=[{BAND_MIN}, {BAND_MAX}]",
             "Constrain the upstream authoring instead of adding obscurity: do not pre-solve any hard step "
             "for the solver (no worked steps, intermediate values, or reference computations in the "
             "instruction, data, or examples); keep the core mechanism chain whole instead of splitting it "
@@ -1905,8 +2049,8 @@ def _band_finding(rewards: list[float], mean: float, above: bool) -> dict:
         )
     return _finding(
         "calibration-mean-below-band",
-        f"Calibration mean {mean:.6g} is below the {BAND_MIN} floor (task is too hard or unsolvable)",
-        f"rewards={', '.join(_fmt(value) for value in rewards)}; mean={mean:.6g}; band=[{BAND_MIN}, {BAND_MAX}]",
+        f"Calibration mean {mean_text} is below the {BAND_MIN} floor (task is too hard or unsolvable)",
+        f"rewards={', '.join(_fmt(value) for value in rewards)}; mean={mean_text}; band=[{BAND_MIN}, {BAND_MAX}]",
         "Check input completeness, instruction clarity, verifier tolerance and time budget first; "
         "only then reduce reasoning difficulty.",
     )
@@ -1952,7 +2096,9 @@ def _write_infrastructure(calibration_dir: Path, failure: InfrastructureFailure,
 
 __all__ = [
     "BAND_MAX",
+    "BAND_MAX_EXACT",
     "BAND_MIN",
+    "BAND_MIN_EXACT",
     "POOL_ENV",
     "REPORT_SCHEMA",
     "SAMPLES",

@@ -10,7 +10,9 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from pipeline_runner.artifacts import ArtifactError, release_digest
-from pipeline_runner.pipeline import AUDIT, BUILD, QUALIFY, VERIFY, Pipeline
+from pipeline_runner.pipeline import (
+    AUDIT, BLIND_SOLVE, BUILD, QUALIFY, RECONCILE, VERIFY, Pipeline,
+)
 from pipeline_runner.runtime.failures import InfrastructureFailure
 from pipeline_runner.tests.test_pipeline import FakeAuthoring, FakeBackend, FakeStage, GATES, use_test_skills
 
@@ -31,7 +33,7 @@ class RecoveryStage(FakeStage):
         handoff = ()
         if self.role == VERIFY:
             handoff = tuple((request / "inbox" / name).read_bytes() for name in (
-                "qualification.json", "draft/candidates/candidate-2/task-spec.json", "paper/paper.txt",
+                "reconciled/reconcile.json", "reconciled/instruction.md", "reconciled/environment/Dockerfile",
             ))
         self.backend.attempts.append(Attempt(self.role, self.id, outbox.parent, handoff))
         if self.role == AUDIT:
@@ -60,6 +62,16 @@ class RecoveryBackend(FakeBackend):
     async def authoring_session(self, private):
         async with super().authoring_session(private) as authoring:
             yield RecoveryAuthoring(self, authoring.id)
+
+    @asynccontextmanager
+    async def blind_solve_session(self, private):
+        async with super().blind_solve_session(private) as stage:
+            yield RecoveryStage(self, BLIND_SOLVE, stage.id)
+
+    @asynccontextmanager
+    async def verification_session(self, private):
+        async with super().verification_session(private) as verification:
+            yield RecoveryAuthoring(self, verification.id)
 
     @asynccontextmanager
     async def session(self, role, private):
@@ -106,12 +118,17 @@ class RuntimeRecoveryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([attempt.role for attempt in backend.attempts], list(roles))
 
     def assert_verifier_retried_in_isolation(self, backend):
-        qualify, build, first, retry = backend.attempts[:4]
-        self.assertEqual([a.role for a in (qualify, build, first, retry)], [QUALIFY, BUILD, VERIFY, VERIFY])
+        qualify, build, blind, reconcile, first, retry = backend.attempts[:6]
+        self.assertEqual(
+            [a.role for a in (qualify, build, blind, reconcile, first, retry)],
+            [QUALIFY, BUILD, BLIND_SOLVE, RECONCILE, VERIFY, VERIFY],
+        )
         self.assertEqual(qualify.sandbox, build.sandbox)
+        self.assertNotEqual(build.sandbox, blind.sandbox)
+        self.assertNotEqual(blind.sandbox, first.sandbox)
         self.assertNotEqual(build.sandbox, first.sandbox)
         self.assertNotEqual(first.sandbox, retry.sandbox)
-        self.assertIn((VERIFY, retry.sandbox), backend.opened)
+        self.assertIn(("verification", retry.sandbox), backend.opened)
         self.assertNotEqual(first.target, retry.target)
         self.assertEqual(first.handoff, retry.handoff)
 
@@ -123,7 +140,7 @@ class RuntimeRecoveryTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual((result["status"], result["reason"]), ("passed", "audit_passed"))
         self.assertEqual(result["outer"], 1)
-        self.assert_roles(backend, QUALIFY, BUILD, VERIFY, VERIFY, AUDIT)
+        self.assert_roles(backend, QUALIFY, BUILD, BLIND_SOLVE, RECONCILE, VERIFY, VERIFY, AUDIT)
         self.assert_verifier_retried_in_isolation(backend)
         self.assertNotIn(backend.attempts[-1].sandbox, {a.sandbox for a in backend.attempts[:-1]})
         lint.assert_awaited_once()
@@ -137,7 +154,7 @@ class RuntimeRecoveryTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual((result["status"], result["reason"]), ("error", "infrastructure_error"))
         self.assertIs(result["retryable"], True)
-        self.assert_roles(backend, QUALIFY, BUILD, VERIFY, VERIFY)
+        self.assert_roles(backend, QUALIFY, BUILD, BLIND_SOLVE, RECONCILE, VERIFY, VERIFY)
         self.assert_verifier_retried_in_isolation(backend)
         lint.assert_not_awaited()
 
@@ -149,19 +166,26 @@ class RuntimeRecoveryTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual((result["status"], result["reason"]), ("error", "infrastructure_error"))
         self.assertIs(result["retryable"], False)
-        self.assert_roles(backend, QUALIFY, BUILD, VERIFY)
+        self.assert_roles(backend, QUALIFY, BUILD, BLIND_SOLVE, RECONCILE, VERIFY)
         self.assertEqual(backend.opened, [("authoring", backend.attempts[0].sandbox),
-                                          (VERIFY, backend.attempts[2].sandbox)])
+                                          (BLIND_SOLVE, backend.attempts[2].sandbox),
+                                          ("verification", backend.attempts[4].sandbox)])
         lint.assert_not_awaited()
 
     async def test_failing_audit_still_blocks_release_after_recovery(self):
-        backend = RecoveryBackend(self, verdicts=("pass",) * 3, audits=("fail",) * 3)
+        backend = RecoveryBackend(
+            self, verdicts=("pass",) * 3, audits=("fail",) * 3,
+            audit_owners=("construction", "construction"),
+        )
 
         result = await self.invoke(backend)
 
         self.assertEqual((result["status"], result["reason"]), ("failed", "audit_attempts_exhausted"))
         self.assert_roles(
-            backend, QUALIFY, BUILD, VERIFY, VERIFY, AUDIT, BUILD, VERIFY, AUDIT, BUILD, VERIFY, AUDIT,
+            backend,
+            QUALIFY, BUILD, BLIND_SOLVE, RECONCILE, VERIFY, VERIFY, AUDIT,
+            BUILD, BLIND_SOLVE, RECONCILE, VERIFY, AUDIT,
+            BUILD, BLIND_SOLVE, RECONCILE, VERIFY, AUDIT,
         )
         self.assert_verifier_retried_in_isolation(backend)
         self.assertFalse(backend.release.exists())
@@ -173,10 +197,14 @@ class RuntimeRecoveryTest(unittest.IsolatedAsyncioTestCase):
         result = await self.invoke(backend, lint=lint)
 
         self.assertEqual((result["status"], result["reason"]), ("error", "stage_artifact_repair_exhausted"))
-        self.assert_roles(backend, QUALIFY, BUILD, VERIFY, VERIFY)
-        self.assertEqual([entry[:2] for entry in backend.repairs], [(VERIFY, backend.attempts[-1].sandbox)] * 2)
+        self.assert_roles(backend, QUALIFY, BUILD, BLIND_SOLVE, RECONCILE, VERIFY, VERIFY)
+        from pipeline_runner.runtime.pipeline import ARTIFACT_REPAIR_LIMIT
+        self.assertEqual(
+            [entry[:2] for entry in backend.repairs],
+            [(VERIFY, backend.attempts[-1].sandbox)] * ARTIFACT_REPAIR_LIMIT,
+        )
         self.assert_verifier_retried_in_isolation(backend)
-        self.assertEqual(lint.await_count, 3)
+        self.assertEqual(lint.await_count, ARTIFACT_REPAIR_LIMIT + 1)
         self.assertFalse(backend.release.exists())
 
     async def test_audit_pass_with_wrong_digest_cannot_publish_after_recovery(self):
@@ -187,6 +215,6 @@ class RuntimeRecoveryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result["status"], result["reason"]), ("error", "stage_artifact_repair_exhausted"))
         self.assertIs(result["retryable"], True)
         self.assertEqual(result["phase"], AUDIT)
-        self.assert_roles(backend, QUALIFY, BUILD, VERIFY, VERIFY, AUDIT)
+        self.assert_roles(backend, QUALIFY, BUILD, BLIND_SOLVE, RECONCILE, VERIFY, VERIFY, AUDIT)
         self.assert_verifier_retried_in_isolation(backend)
         self.assertFalse(backend.release.exists())

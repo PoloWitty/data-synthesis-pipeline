@@ -119,9 +119,12 @@ class LocalEnv:
 
 
 class LocalStage(E2BStage):
-    async def _read_archive(self, path, limit):
+    async def _read_archive(self, path, limit, *, destination=None):
         data = Path(path).read_bytes()
         assert len(data) <= limit
+        if destination is not None:
+            destination.write(data)
+            return None
         return data
 
 

@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 
 from pipeline_runner.artifacts import ArtifactError, read_json, release_digest, write_json
 from pipeline_runner.observability.dashboard import snapshots
-from pipeline_runner.pipeline import AUDIT, BUILD, QUALIFY, VERIFY, Pipeline
+from pipeline_runner.pipeline import AUDIT, BLIND_SOLVE, BUILD, QUALIFY, RECONCILE, VERIFY, Pipeline
 from pipeline_runner.runtime.checkpoints import Checkpoints, run_lock
 from pipeline_runner.tests.test_pipeline import FakeAuthoring, FakeBackend, FakeStage, GATES, use_test_skills
 
@@ -59,6 +59,11 @@ class CheckpointBackend(FakeBackend):
             self.test.assertEqual(kwargs, {})
         async with super().authoring_session(private) as authoring:
             yield InterruptAuthoring(self, authoring.id)
+
+    @asynccontextmanager
+    async def verification_session(self, private):
+        async with super().verification_session(private) as verification:
+            yield InterruptAuthoring(self, verification.id)
 
     @asynccontextmanager
     async def session(self, role, private, **kwargs):
@@ -159,6 +164,8 @@ class CheckpointResumeTest(unittest.IsolatedAsyncioTestCase):
         targets = {
             QUALIFY: run_dir / "private" / "qualification",
             BUILD: run_dir / "private" / "round-1" / "attempt-1" / "construction",
+            BLIND_SOLVE: run_dir / "private" / "round-1" / "attempt-1" / "blind-solve",
+            RECONCILE: run_dir / "private" / "round-1" / "attempt-1" / "reconcile",
             VERIFY: run_dir / "private" / "round-1" / "attempt-1" / "verifier",
             AUDIT: run_dir / "private" / "round-1" / "audit",
         }
@@ -179,7 +186,9 @@ class CheckpointResumeTest(unittest.IsolatedAsyncioTestCase):
         records = {role: read_json(completion_marker(target)) for role, target in targets.items()}
         authoring = {records[role]["sandbox"] for role in (QUALIFY, BUILD)}
         self.assertEqual(len(authoring), 1)
-        self.assertNotIn(records[VERIFY]["sandbox"], authoring)
+        self.assertNotIn(records[BLIND_SOLVE]["sandbox"], authoring)
+        self.assertNotIn(records[RECONCILE]["sandbox"], authoring)
+        self.assertEqual(records[RECONCILE]["sandbox"], records[VERIFY]["sandbox"])
         self.assertNotIn(records[AUDIT]["sandbox"], authoring)
 
         audit = read_json(targets[AUDIT] / "response" / "hack-audit.json")
@@ -188,7 +197,7 @@ class CheckpointResumeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(audit["package_sha256"], result["package_sha256"])
         self.assertEqual(release_digest(run_dir / "task"), result["package_sha256"])
         self.assertEqual(backend.authoring_calls, [{}])
-        self.assertEqual([role for role, _ in backend.session_calls], [VERIFY, AUDIT])
+        self.assertEqual([role for role, _ in backend.session_calls], [AUDIT])
 
     async def test_resume_reuses_completed_stages_and_retries_in_new_directory(self):
         _, paper, run_dir = self.case()
@@ -290,9 +299,10 @@ class CheckpointResumeTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual((result["status"], result["reason"]), ("error", "stage_artifact_repair_exhausted"))
         self.assertIs(result["retryable"], True)
-        self.assertEqual([call[0] for call in first.calls], [QUALIFY, BUILD, VERIFY])
-        self.assertEqual(len(first.repairs), 2)
-        self.assertEqual(set(self.markers(run_dir)), {"qualification", "construction"})
+        self.assertEqual([call[0] for call in first.calls], [QUALIFY, BUILD, BLIND_SOLVE, RECONCILE, VERIFY])
+        from pipeline_runner.runtime.pipeline import ARTIFACT_REPAIR_LIMIT
+        self.assertEqual(len(first.repairs), ARTIFACT_REPAIR_LIMIT)
+        self.assertEqual(set(self.markers(run_dir)), {"qualification", "construction", "blind-solve", "reconcile"})
         before = self.markers(run_dir)
 
         next_backend = CheckpointBackend(self)
@@ -301,9 +311,9 @@ class CheckpointResumeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call[0] for call in next_backend.calls], [VERIFY, AUDIT])
         self.assertEqual({key: self.markers(run_dir)[key] for key in before}, before)
 
-    async def test_safety_boundary_error_cannot_be_resumed(self):
+    async def test_non_retryable_audit_error_cannot_be_resumed(self):
         _, paper, run_dir = self.case()
-        first = CheckpointBackend(self, audit_error="safety_boundary")
+        first = CheckpointBackend(self, audit_error="fatal_audit_error", audit_error_retryable=False)
         failed = await self.invoke(first, paper=paper, run_dir=run_dir)
         self.assertEqual((failed["status"], failed["reason"]), ("error", "audit_stage_error"))
         self.assertIs(failed["retryable"], False)
@@ -352,7 +362,7 @@ class CheckpointResumeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(store.opened, store.closed)
         self.assertEqual(store.opened[0].checkpoint_id, manifest["checkpoint_id"])
         self.assertEqual(backend.authoring_calls, [{"scratch": store.opened[0]}])
-        self.assertEqual([role for role, _ in backend.session_calls], [VERIFY, AUDIT])
+        self.assertEqual([role for role, _ in backend.session_calls], [AUDIT])
         self.assertTrue(all(not kwargs for _, kwargs in backend.session_calls))
 
     async def test_resume_reuses_scratch_checkpoint_id_without_passing_it_to_audit(self):
@@ -371,9 +381,9 @@ class CheckpointResumeTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result["status"], "passed")
         self.assertEqual({stash.checkpoint_id for stash in second_store.opened}, {checkpoint_id})
-        self.assertEqual(second_store.opened, second_store.closed)
+        self.assertEqual(second_store.closed, second_store.opened)
         self.assertEqual(backend.authoring_calls, [])
-        self.assertEqual([role for role, _ in backend.session_calls], [VERIFY, AUDIT])
+        self.assertEqual([role for role, _ in backend.session_calls], [AUDIT])
 
     async def test_authoring_session_gets_no_scratch_without_a_store(self):
         _, paper, run_dir = self.case()
@@ -383,7 +393,7 @@ class CheckpointResumeTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result["status"], "passed")
         self.assertEqual(backend.authoring_calls, [{}])
-        self.assertEqual(backend.session_calls, [(VERIFY, {}), (AUDIT, {})])
+        self.assertEqual(backend.session_calls, [(AUDIT, {})])
 
     async def test_resume_rejects_legacy_directory_without_manifest(self):
         _, paper, run_dir = self.case()

@@ -14,7 +14,7 @@ from pipeline_runner.observability.dashboard import create_app, managed_root, ru
 from pipeline_runner.backends.e2b import AgentWatchdog, E2BStage
 from pipeline_runner.observability.harbor_archive import _stage_workflow_transcripts, archive
 from pipeline_runner.observability.observe import RunObserver, now
-from pipeline_runner.pipeline import AUDIT, BUILD, QUALIFY, VERIFY, Pipeline
+from pipeline_runner.pipeline import AUDIT, BLIND_SOLVE, BUILD, QUALIFY, RECONCILE, VERIFY, Pipeline
 from pipeline_runner.runtime.sandbox import BUILD_SANDBOX, HACK_CHECK_SANDBOX
 from pipeline_runner.runtime.failures import InfrastructureFailure, report_issue
 
@@ -287,7 +287,7 @@ class JournalTest(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(
                 {event["stage"] for event in events if event["event"] == "execution_started"},
-                {QUALIFY, BUILD, VERIFY, AUDIT},
+                {QUALIFY, BUILD, BLIND_SOLVE, RECONCILE, VERIFY, AUDIT},
             )
 
     async def test_stale_controller_only_if_running(self):

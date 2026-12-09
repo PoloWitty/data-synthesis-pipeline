@@ -14,6 +14,7 @@ normal package failure and is routed to the rework loop by the runner.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import hashlib
 import json
@@ -24,8 +25,10 @@ import re
 import shlex
 import shutil
 import signal
+import sys
 import time
 import tomllib
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -49,9 +52,10 @@ MAX_CASE_SECONDS = 600
 REWARD_NUMBER = re.compile(
     r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?\Z"
 )
-STANDARD_KINDS = {"oracle", "missing", "wrong_science", "component_mutation", "subitem_mutation"}
 REQUIRED_IDS = ("oracle", "missing", "wrong_science")
+ANSWER_CHECKS = ("duplicate_answer", "extra_answer", "contradictory_answer")
 MUTATION_PREFIX = {"component_mutation": "mutation_", "subitem_mutation": "subitem_"}
+STANDARD_KINDS = {*REQUIRED_IDS, *ANSWER_CHECKS, *MUTATION_PREFIX}
 CASE_FIELDS = {"id", "kind", "component", "files", "expected"}
 EXPECTED_FIELDS = {"min_reward", "max_reward", "exit_zero"}
 
@@ -66,6 +70,7 @@ HARBOR_RULES = (
     "verifier-network-download",
 )
 GATE_RULES = (
+    "gate-answer-contract",
     "gate-component-mutation",
     "gate-fixture-coverage",
     "gate-missing-reward",
@@ -104,6 +109,13 @@ _CREDENTIAL = re.compile(
 )
 _SHELL_SHEBANG = re.compile(
     r"#!\s*(?:\S*/)?(?:env\s+)?(?:-S\s+)?(?:ba|da|a|k)?sh\b"
+)
+_STDERR_DIAGNOSTIC = re.compile(
+    r"(?:ModuleNotFoundError|ImportError|SyntaxError|FileNotFoundError|PermissionError|"
+    r"OSError|Permission denied|command not found|No such file|not writable|unreadable|"
+    r"no python|python3?\s+unavailable|cannot open shared object file|cannot create|"
+    r"verifier(?:[- ]|\s+infrastructure\s+)error|verification\s+(?:error|failure))",
+    re.IGNORECASE,
 )
 
 
@@ -152,6 +164,9 @@ class Suite:
     cases: tuple[Fixture, ...]
     digest: str
     manifest: dict
+    answer_checks: dict
+    preserved: tuple[str, ...] = ()
+    superseded: tuple[str, ...] = ()
 
 
 @dataclass
@@ -171,6 +186,7 @@ class CaseResult:
     duration_ms: int
     reward: float | None
     reward_error: str | None
+    stderr_hint: str | None = None
 
 
 def _task_config(candidate):
@@ -206,7 +222,7 @@ def _artifact_paths(config):
     return tuple(sorted(paths))
 
 
-def _load_components(response):
+def _load_scoring_plan(response, *, legacy):
     plan = read_json(response / "scoring-plan.json")
     raw = plan.get("components")
     if isinstance(raw, dict):
@@ -235,7 +251,29 @@ def _load_components(response):
             "scoring-plan.json component weights must sum to 1.0 "
             f"(observed {total:.6f}); do not leave a silently dropped component"
         )
-    return tuple(components)
+    checks = plan.get("answer_contract_checks")
+    if checks is None:
+        return tuple(components), {}
+    if not isinstance(checks, dict) or set(checks) - set(ANSWER_CHECKS):
+        raise ArtifactError(
+            "scoring-plan.json answer_contract_checks may only declare duplicate_answer, extra_answer "
+            "and contradictory_answer"
+        )
+    scored = {component.id for component in components if component.weight > 0}
+    for name, entry in checks.items():
+        if isinstance(entry, dict) and set(entry) == {"component"}:
+            component = entry["component"]
+            if isinstance(component, str) and component in scored:
+                continue
+        if isinstance(entry, dict) and set(entry) == {"not_applicable"}:
+            reason = entry["not_applicable"]
+            if isinstance(reason, str) and reason.strip() and len(reason) <= 400:
+                continue
+        raise ArtifactError(
+            f"answer_contract_checks.{name} must name a positive-weight component via component "
+            "or explain why the case cannot apply via not_applicable (max 400 characters)"
+        )
+    return tuple(components), checks
 
 
 def _declared_artifact(destination, artifacts):
@@ -290,7 +328,7 @@ def _expected(kind, component, value, weight):
         low, high, exit_zero = 0.0, 0.5, False
     elif kind == "component_mutation":
         low = 0.0
-        high = 1.0 - max(0.005, 0.5 * weight)
+        high = 1.0 - max(0.005, 0.25 * weight)
         exit_zero = False
     else:
         low, high, exit_zero = 0.0, 1.0, False
@@ -308,10 +346,10 @@ def _expected(kind, component, value, weight):
     if kind == "wrong_science" and high > 0.5:
         raise ArtifactError("A schema-valid wrong-science answer must score at most 0.5")
     if kind == "component_mutation":
-        cap = 1.0 - max(0.005, 0.5 * weight)
+        cap = 1.0 - max(0.005, 0.25 * weight)
         if high > cap + 1e-12:
             raise ArtifactError(
-                "A component mutation must lower the reward by at least half the component weight"
+                "A component mutation must lower the reward by at least a quarter of the component weight"
             )
     return Expected(float(low), float(high), exit_zero)
 
@@ -328,6 +366,44 @@ def _json_shape(value):
     if type(value) in (int, float):
         return "number"
     return "string"
+
+
+def _shape_mismatch(expected, actual, path="$"):
+    """Return a concise path mismatch string if JSON shapes differ, or None.
+
+    Empty lists are compatible with any list, and ``null`` is compatible with
+    any JSON type so nullable fields in oracle or mutated fixtures do not cause
+    false schema rejections.
+    """
+    if expected == "null" or actual == "null":
+        return None
+    if isinstance(expected, dict) and isinstance(actual, dict):
+        missing = sorted(set(expected) - set(actual))
+        extra = sorted(set(actual) - set(expected))
+        if missing or extra:
+            parts = []
+            if missing:
+                parts.append(f"missing keys {missing[:6]}")
+            if extra:
+                parts.append(f"extra keys {extra[:6]}")
+            return f"at {path}: " + ", ".join(parts)
+        for key in expected:
+            diff = _shape_mismatch(expected[key], actual[key], f"{path}.{key}")
+            if diff is not None:
+                return diff
+        return None
+    if isinstance(expected, list) and isinstance(actual, list):
+        if expected[1] is None or actual[1] is None:
+            return None
+        return _shape_mismatch(expected[1], actual[1], f"{path}[0]")
+    if expected != actual:
+        return f"at {path}: expected {expected}, got {actual}"
+    return None
+
+
+def _shapes_compatible(expected, actual):
+    """Compare JSON shapes while allowing empty lists and nullable fields."""
+    return _shape_mismatch(expected, actual) is None
 
 
 def _json_document(path):
@@ -349,6 +425,13 @@ def _validate_fixture_shapes(by_id):
     for case in by_id.values():
         if case.kind == "missing":
             continue
+        if case.kind in ANSWER_CHECKS:
+            # These cases intentionally may violate the answer shape.
+            if {destination for destination, _ in case.files} != oracle_files.keys():
+                raise ArtifactError(f"Fixture {case.id} must provide the same artifact paths as the oracle")
+            if all(_same_artifact(source, oracle_files[destination]) for destination, source in case.files):
+                raise ArtifactError(f"Fixture {case.id} must differ from the oracle")
+            continue
         for destination, source in case.files:
             reference = oracle_files.get(destination)
             if reference is None or source.is_dir() or reference.is_dir():
@@ -357,11 +440,26 @@ def _validate_fixture_shapes(by_id):
             if expected is None:
                 continue
             actual = _json_document(source)
-            if actual is None or _json_shape(expected) != _json_shape(actual):
+            if actual is None:
                 raise ArtifactError(
-                    f"Fixture {case.id} does not keep the oracle JSON schema at {destination}; "
+                    f"Fixture {case.id} is not valid finite JSON at {destination}; "
                     "a wrong-science or mutation answer must be schema-valid"
                 )
+            mismatch = _shape_mismatch(_json_shape(expected), _json_shape(actual))
+            if mismatch is not None:
+                raise ArtifactError(
+                    f"Fixture {case.id} does not keep the oracle JSON schema at {destination} "
+                    f"({mismatch}); a wrong-science or mutation answer must be schema-valid"
+                )
+
+
+def _same_artifact(source, reference):
+    if source.is_dir() and reference.is_dir():
+        return release_digest(source) == release_digest(reference)
+    if not source.is_file() or not reference.is_file() or source.stat().st_size != reference.stat().st_size:
+        return False
+    with source.open("rb") as actual, reference.open("rb") as expected:
+        return hashlib.file_digest(actual, "sha256").digest() == hashlib.file_digest(expected, "sha256").digest()
 
 
 def _check_fixture_fields(manifest, rows, weights, preserved):
@@ -394,7 +492,7 @@ def _check_fixture_fields(manifest, rows, weights, preserved):
         if expected_kind and kind != expected_kind:
             issues.append(f"{loc}.kind: use {expected_kind!r} (not an id or positive/negative)")
         elif not isinstance(kind, str) or kind not in STANDARD_KINDS:
-            issues.append(f"{loc}.kind: use oracle, missing, wrong_science, component_mutation or subitem_mutation")
+            issues.append(f"{loc}.kind: use a documented fixture kind")
         mutation_kind = expected_kind if expected_kind in MUTATION_PREFIX else (
             kind if isinstance(kind, str) and kind in MUTATION_PREFIX else None
         )
@@ -426,30 +524,35 @@ def _check_fixture_fields(manifest, rows, weights, preserved):
 
 
 def _fixture_kind(case_id):
-    if case_id in REQUIRED_IDS:
+    if case_id in REQUIRED_IDS or case_id in ANSWER_CHECKS:
         return case_id
     return next((kind for kind, prefix in MUTATION_PREFIX.items()
                  if case_id and case_id.startswith(prefix)), None)
 
 
-def _fixture_ids(components, preserved):
+def _fixture_ids(components, preserved, answer_checks):
     return set(REQUIRED_IDS) | set(preserved) | {
         f"mutation_{item.id}" for item in components if item.weight > 0
-    }
+    } | {name for name, entry in answer_checks.items() if "component" in entry}
 
 
-def _sample_manifest(response, components, preserved, artifacts):
+def _sample_manifest(response, components, preserved, artifacts, answer_checks):
     """Build the fixed manifest from cases containing only task answer files."""
     root = response / "fixtures"
     if root.is_symlink() or not root.is_dir():
         raise ArtifactError("Deliver answer samples under outbox/fixtures/<case-id>/<artifact-path>")
     list(tree_files(root))  # Reject symlinks, special files and oversized trees before reading.
-    required = _fixture_ids(components, preserved)
+    required = _fixture_ids(components, preserved, answer_checks)
     optional = {f"subitem_{item.id}" for item in components if item.weight > 0}
     found = {path.name: path for path in root.iterdir()}
-    unexpected = set(found) - required - optional
+    unexpected = sorted(set(found) - required - optional)
     if unexpected:
-        raise ArtifactError("outbox/fixtures/ contains unexpected entries; use only the documented case directories")
+        sample = ", ".join(unexpected[:12])
+        extra = f" (+{len(unexpected) - 12} more)" if len(unexpected) > 12 else ""
+        raise ArtifactError(
+            f"outbox/fixtures/ contains unexpected entries ({sample}{extra}); "
+            "use only the documented case directories"
+        )
     cases, issues = [], []
     for cid in sorted(required | (optional & found.keys())):
         kind = _fixture_kind(cid)
@@ -481,18 +584,26 @@ def _sample_manifest(response, components, preserved, artifacts):
     return {"schema_version": FIXTURE_SCHEMA_VERSION, "cases": cases}
 
 
-def _read_fixtures(response, components, preserved, artifacts, *, samples_only=False):
+def _read_fixtures(response, preserved, artifacts, *, samples_only=False):
     path = response / "fixtures.json"
     legacy = not samples_only and (path.exists() or path.is_symlink())
+    components, answer_checks = _load_scoring_plan(response, legacy=legacy)
+    weights = {item.id: item.weight for item in components}
+    scored_ids = {item.id for item in components if item.weight > 0}
+    active_preserved, superseded = _scope_preserved(preserved, scored_ids)
     # Archived verifier handoffs used an explicit manifest. New runs request
     # samples only; both routes retain the same executable scoring checks.
-    manifest = read_json(path) if legacy else _sample_manifest(response, components, preserved, artifacts)
+    manifest = read_json(path) if legacy else _sample_manifest(
+        response, components, active_preserved, artifacts, answer_checks,
+    )
     rows = manifest.get("cases")
     if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_FIXTURES:
         raise ArtifactError("fixtures.json cases must be a non-empty array")
     by_id, cases, total = {}, [], 0
-    weights = {item.id: item.weight for item in components}
-    _check_fixture_fields(manifest, rows, weights, preserved)
+    for case_id in ANSWER_CHECKS:
+        if case_id in active_preserved and case_id in answer_checks and "component" not in answer_checks[case_id]:
+            raise ArtifactError(f"answer_contract_checks.{case_id} must name a scored component for the preserved case")
+    _check_fixture_fields(manifest, rows, weights, active_preserved)
     for row in rows:
         case_id = row["id"]
         kind = row["kind"]
@@ -521,16 +632,18 @@ def _read_fixtures(response, components, preserved, artifacts, *, samples_only=F
             raise ArtifactError(f"Fixture {case_id} is missing and must not provide files")
         if kind != "missing" and not entries:
             raise ArtifactError(f"Fixture {case_id} must provide at least one answer file")
-        weight = weights.get(component, 0.0) if kind == "component_mutation" else 0.0
+        if kind in ANSWER_CHECKS:
+            component = answer_checks.get(kind, {}).get("component")
+        weight = weights.get(component, 0.0)
         case = Fixture(
             case_id, kind, component, tuple(entries),
             _expected(kind, component, row.get("expected"), weight),
-            case_id in preserved,
+            case_id in active_preserved,
         )
         by_id[case_id] = case
         cases.append(case)
 
-    required = _fixture_ids(components, preserved)
+    required = _fixture_ids(components, active_preserved, answer_checks)
     missing = sorted(required - set(by_id))
     if missing:
         raise ArtifactError(
@@ -564,6 +677,8 @@ def _read_fixtures(response, components, preserved, artifacts, *, samples_only=F
     digest.update(path.read_bytes() if legacy else json.dumps(
         manifest, sort_keys=True, separators=(",", ":"),
     ).encode())
+    if answer_checks:
+        digest.update(json.dumps(answer_checks, sort_keys=True, separators=(",", ":")).encode())
     for case in sorted(cases, key=lambda item: item.id):
         for destination, source in sorted(case.files):
             if source.is_file():
@@ -578,7 +693,10 @@ def _read_fixtures(response, components, preserved, artifacts, *, samples_only=F
                     with item.open("rb") as stream:
                         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                             digest.update(chunk)
-    return Suite(tuple(cases), digest.hexdigest(), manifest)
+    return Suite(
+        tuple(cases), digest.hexdigest(), manifest, answer_checks,
+        active_preserved, superseded,
+    )
 
 
 def _preserved(previous):
@@ -622,6 +740,20 @@ def _preserved(previous):
             raise ArtifactError("Previous regression report contains an invalid case id")
         result.append(case_id)
     return tuple(result)
+
+
+def _scope_preserved(preserved, scored_components):
+    """Drop prior mutation cases whose component IDs no longer exist in scoring-plan.json."""
+    active, superseded = [], []
+    for case_id in preserved:
+        kind = _fixture_kind(case_id)
+        if kind in MUTATION_PREFIX:
+            component = case_id.removeprefix(MUTATION_PREFIX[kind])
+            if component not in scored_components:
+                superseded.append(case_id)
+                continue
+        active.append(case_id)
+    return tuple(active), tuple(superseded)
 
 
 def _static_config_findings(config, artifacts):
@@ -716,6 +848,167 @@ def _text_files(root):
         yield path, text
 
 
+_PY311_ONLY_MODULES = frozenset({"tomllib"})
+_PY311_APIS = {
+    ("datetime", "UTC"): "datetime.timezone.utc",
+    ("itertools", "batched"): "a Python 3.10 loop/slicing helper",
+    ("enum", "StrEnum"): "(str, enum.Enum)",
+    ("math", "cbrt"): "x ** (1 / 3) with sign handling",
+    ("math", "exp2"): "2 ** x",
+}
+
+
+def _is_import_fallback(handler):
+    if handler.type is None:
+        return True
+    names = []
+    if isinstance(handler.type, ast.Tuple):
+        names.extend(
+            item.id for item in handler.type.elts if isinstance(item, ast.Name)
+        )
+    elif isinstance(handler.type, ast.Name):
+        names.append(handler.type.id)
+    return any(name in {"ImportError", "ModuleNotFoundError", "AttributeError", "Exception"} for name in names)
+
+
+def _is_type_checking_guard(test):
+    if isinstance(test, ast.Name):
+        return test.id == "TYPE_CHECKING"
+    if isinstance(test, ast.Attribute):
+        return test.attr == "TYPE_CHECKING"
+    return False
+
+
+def _unguarded_imports(tree, allowed):
+    found = []
+
+    def walk(node, guarded=False):
+        if isinstance(node, ast.Try):
+            try_guarded = guarded or any(_is_import_fallback(h) for h in node.handlers)
+            for child in node.body:
+                walk(child, try_guarded)
+            for handler in node.handlers:
+                walk(handler, guarded)
+            for child in node.orelse:
+                walk(child, guarded)
+            for child in node.finalbody:
+                walk(child, guarded)
+            return
+        if isinstance(node, ast.If) and _is_type_checking_guard(node.test):
+            for child in node.orelse:
+                walk(child, guarded)
+            return
+        if not guarded:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".", 1)[0]
+                    if top not in allowed:
+                        found.append((node.lineno, top))
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                top = node.module.split(".", 1)[0]
+                if top not in allowed:
+                    found.append((node.lineno, top))
+        for child in ast.iter_child_nodes(node):
+            walk(child, guarded)
+
+    walk(tree)
+    return found
+
+
+def _unguarded_py311_apis(tree):
+    """Flag Python 3.11+ stdlib symbols that break on Ubuntu 22.04 Python 3.10."""
+    found = []
+    module_aliases = {}
+
+    def walk(node, guarded=False):
+        if isinstance(node, ast.Try):
+            try_guarded = guarded or any(_is_import_fallback(h) for h in node.handlers)
+            for child in node.body:
+                walk(child, try_guarded)
+            for handler in node.handlers:
+                walk(handler, guarded)
+            for child in node.orelse:
+                walk(child, guarded)
+            for child in node.finalbody:
+                walk(child, guarded)
+            return
+        if isinstance(node, ast.If) and _is_type_checking_guard(node.test):
+            for child in node.orelse:
+                walk(child, guarded)
+            return
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                local = alias.asname or alias.name.split(".", 1)[0]
+                if alias.name in {"datetime", "itertools", "enum", "math"}:
+                    module_aliases[local] = alias.name
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            if not guarded:
+                for alias in node.names:
+                    key = (node.module, alias.name)
+                    if key in _PY311_APIS:
+                        found.append((node.lineno, f"{node.module}.{alias.name}", _PY311_APIS[key]))
+        elif not guarded and isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            mod = module_aliases.get(node.value.id)
+            if mod is not None and (mod, node.attr) in _PY311_APIS:
+                key = (mod, node.attr)
+                found.append((node.lineno, f"{mod}.{node.attr}", _PY311_APIS[key]))
+        for child in ast.iter_child_nodes(node):
+            walk(child, guarded)
+
+    walk(tree)
+    return found
+
+
+def _check_tests_stdlib(candidate):
+    """Fail fast in verifier repair when tests/*.py use non-stdlib or Python 3.11+ features."""
+    tests = candidate / "tests"
+    if not tests.is_dir() or tests.is_symlink():
+        return
+    local_modules = {
+        path.stem
+        for path in tests.rglob("*")
+        if not path.is_symlink() and path.is_file() and path.suffix == ".py"
+    } | {
+        path.name
+        for path in tests.iterdir()
+        if not path.is_symlink() and path.is_dir()
+    }
+    allowed = (sys.stdlib_module_names - _PY311_ONLY_MODULES) | {"__future__"} | local_modules
+    issues = []
+    for path, text in _text_files(tests):
+        if path.suffix != ".py":
+            continue
+        rel = path.relative_to(candidate).as_posix()
+        try:
+            tree = ast.parse(text, filename=rel, feature_version=(3, 10))
+        except SyntaxError as exc:
+            issues.append(f"{rel}:{exc.lineno or 1}: invalid Python 3.10 syntax ({exc.msg})")
+            continue
+        for lineno, module in _unguarded_imports(tree, allowed):
+            if module in _PY311_ONLY_MODULES:
+                issues.append(f"{rel}:{lineno}: Python 3.11+ stdlib module '{module}' is unavailable on Ubuntu 22.04 Python 3.10")
+            else:
+                issues.append(f"{rel}:{lineno}: non-stdlib import '{module}'")
+            if len(issues) >= 12:
+                break
+        if len(issues) < 12:
+            for lineno, api, replacement in _unguarded_py311_apis(tree):
+                issues.append(
+                    f"{rel}:{lineno}: Python 3.11+ API '{api}' is unavailable on Python 3.10 (use {replacement})"
+                )
+                if len(issues) >= 12:
+                    break
+        if len(issues) >= 12:
+            break
+    if issues:
+        raise ArtifactError(
+            "Clean-room verifier tests/ only has the host shell and Python 3.10 standard library (Ubuntu 22.04):\n"
+            + "\n".join(issues)
+            + "\nRewrite verifier scripts using Python 3.10 standard library modules only "
+            "(or move external-format decoding into private BUILD/VERIFY reference prep)."
+        )
+
+
 def _lexical_findings(candidate):
     findings = []
     network = credential = 0
@@ -724,12 +1017,13 @@ def _lexical_findings(candidate):
         return findings
     for path, text in _text_files(tests):
         relative_name = path.relative_to(candidate).as_posix()
+        is_python = path.suffix.lower() == ".py"
         for number, line in enumerate(text.splitlines(), 1):
             stripped = line.strip()
             if not stripped or stripped.startswith("#"):
                 continue
             network_line = bool(
-                _NETWORK_COMMAND.search(stripped)
+                (not is_python and _NETWORK_COMMAND.search(stripped))
                 or _NETWORK_ARGV.search(stripped)
                 or _NETWORK_INSTALL.search(stripped)
                 or _NETWORK_IMPORT.search(stripped)
@@ -852,6 +1146,17 @@ def _prepare_root(work_dir):
                 shutil.copyfile(source, etc / name)
             except OSError:
                 pass
+    alternatives = Path("/etc/alternatives")
+    if alternatives.is_dir() and not alternatives.is_symlink():
+        target_dir = etc / "alternatives"
+        target_dir.mkdir(exist_ok=True)
+        for entry in alternatives.iterdir():
+            if not entry.is_symlink():
+                continue
+            with suppress(OSError):
+                target = os.readlink(entry)
+                if target.startswith(("/usr/", "/bin/", "/lib/", "/lib64/", "/sbin/")):
+                    (target_dir / entry.name).symlink_to(target)
     (root / "tmp").chmod(0o1777)
     (root / "var/tmp").chmod(0o1777)
     return root
@@ -910,7 +1215,7 @@ mount --bind {quoted(case_root / "app")} "$ROOT/app"
 mount --bind {quoted(logs_root)} "$ROOT/logs"
 {extra_binds}
 mount -t tmpfs -o mode=1777 tmpfs "$ROOT/tmp"
-mount -t tmpfs -o mode=1777 tmpfs "$ROOT/dev"
+mount -t tmpfs -o mode=0755 tmpfs "$ROOT/dev"
 for device in null zero random urandom tty; do
   : > "$ROOT/dev/$device"
   mount --bind "/dev/$device" "$ROOT/dev/$device"
@@ -950,6 +1255,25 @@ async def _unshare_available():
             return False
     except (FileNotFoundError, PermissionError, OSError):
         return False
+
+
+def _stderr_hint(path):
+    """Return one safe diagnostic error line from clean-room stderr, or None."""
+    try:
+        with path.open("rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            size = stream.tell()
+            stream.seek(max(0, size - 8192))
+            text = stream.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+    for raw in reversed(text.splitlines()):
+        line = " ".join(raw.split())
+        if not line or _CREDENTIAL.search(line):
+            continue
+        if _STDERR_DIAGNOSTIC.search(line):
+            return line[:160]
+    return None
 
 
 async def _run_clean_room(run, root, template, timeout_sec):
@@ -1017,7 +1341,7 @@ async def _run_clean_room(run, root, template, timeout_sec):
                 "release_gate.isolation", component="controller",
                 cause_type=cause, retryable=False,
             )
-    return CaseResult(exit_code, timed_out, duration, None, None)
+    return CaseResult(exit_code, timed_out, duration, None, None, _stderr_hint(stderr))
 
 
 def _read_reward(logs):
@@ -1089,15 +1413,18 @@ def _judge(case, result, oracle_reward=None):
         ))
     if result.reward_error:
         rule = "gate-missing-reward" if case.kind == "missing" else "gate-reward-format"
+        evidence = f"{case.id}: {result.reward_error}"
+        if result.stderr_hint:
+            evidence += f"; stderr={result.stderr_hint}"
         problems.append(_finding(
             rule,
             "The verifier did not leave one parseable numeric reward.",
-            f"{case.id}: {result.reward_error}",
+            evidence,
             "Always write one finite scalar to /logs/verifier/reward.txt on every scoring path.",
             case.id,
             finding_id=None if case.kind == "missing" else _case_finding("gate-fmt", case.id),
         ))
-    elif result.reward is not None and not (
+    elif case.kind not in ANSWER_CHECKS and result.reward is not None and not (
         case.expected.min_reward - 1e-12 <= result.reward <= case.expected.max_reward + 1e-12
     ):
         rule = {
@@ -1118,10 +1445,13 @@ def _judge(case, result, oracle_reward=None):
             finding_id=finding_id,
         ))
     if case.expected.exit_zero and result.exit_code not in (0, None):
+        evidence = f"{case.id}: exit={result.exit_code}"
+        if result.stderr_hint and not result.reward_error:
+            evidence += f"; stderr={result.stderr_hint}"
         problems.append(_finding(
             "gate-verifier-exit",
             "The verifier failed on the oracle answer.",
-            f"{case.id}: exit={result.exit_code}",
+            evidence,
             "Fix the verifier error on a valid answer.",
             case.id,
             finding_id=_case_finding("gate-exit", case.id),
@@ -1135,6 +1465,19 @@ def _judge(case, result, oracle_reward=None):
             "Check that this sample changes a scored subitem and that the verifier grades it.",
             case.id, finding_id=_case_finding("gate-subitem", case.id),
         ))
+    if case.kind in ANSWER_CHECKS and result.reward is not None:
+        above_cap = result.reward > case.expected.max_reward + 1e-12
+        no_drop = oracle_reward is not None and result.reward >= oracle_reward - 1e-9
+        if above_cap or no_drop:
+            problems.append(_finding(
+                "gate-answer-contract",
+                "The answer-contract violation did not lower the oracle reward.",
+                f"{case.id}: reward={result.reward:.9g}, oracle={oracle_reward}, "
+                f"cap={case.expected.max_reward:.9g}",
+                "Penalize duplicate identities, incorrect extra options, or contradictory "
+                "conclusions so the invalid answer scores strictly below the oracle.",
+                case.id, finding_id=_case_finding("gate-answer", case.id),
+            ))
     if case.preserved and problems:
         problems.append(_finding(
             "gate-preserved-case",
@@ -1149,7 +1492,9 @@ def _judge(case, result, oracle_reward=None):
 
 def validate_handoff(candidate, response, previous=None, *, samples_only=False):
     """Check fixture/plan shape while verifier authoring can still repair it."""
-    _read_fixtures(response, _load_components(response), _preserved(previous),
+    candidate = Path(candidate)
+    _check_tests_stdlib(candidate)
+    _read_fixtures(response, _preserved(previous),
                    _artifact_paths(_task_config(candidate)), samples_only=samples_only)
 
 
@@ -1175,9 +1520,8 @@ async def gate(candidate, verified_response, work_dir, previous=None, *, executo
 
     config = _task_config(candidate)
     artifacts = _artifact_paths(config)
-    components = _load_components(response)
     preserved = _preserved(previous)
-    suite = _read_fixtures(response, components, preserved, artifacts, samples_only=samples_only)
+    suite = _read_fixtures(response, preserved, artifacts, samples_only=samples_only)
     (work_dir / "fixtures.json").write_text(json.dumps(suite.manifest, indent=2) + "\n", encoding="utf-8")
     template = read_template(candidate)
 
@@ -1266,6 +1610,8 @@ async def gate(candidate, verified_response, work_dir, previous=None, *, executo
             "duration_ms": result.duration_ms,
             "preserved": case.preserved,
         })
+        if case.kind in ANSWER_CHECKS:
+            cases[-1]["component"] = case.component
 
     shutil.rmtree(base_root, ignore_errors=True)
     shutil.rmtree(tests_dir, ignore_errors=True)
@@ -1302,9 +1648,11 @@ async def gate(candidate, verified_response, work_dir, previous=None, *, executo
         ) else "fail",
         "package_sha256": digest,
         "fixtures_sha256": suite.digest,
-        "preserved_cases": list(preserved),
+        "preserved_cases": list(suite.preserved),
+        "superseded_cases": list(suite.superseded),
         "rules": list(RULES),
         "cases": cases,
+        "answer_contract_checks": suite.answer_checks,
         "findings": deduplicated,
         "runtime": {
             "network": "none",

@@ -7,6 +7,7 @@ from contextvars import ContextVar
 
 _sink = ContextVar("x5_diagnostic_sink", default=None)
 _id = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
+_http_prefix = re.compile(r"^(?P<status>[1-5][0-9]{2}):")
 _HARBOR_PROVIDER_ERRORS = {
     "ApiRateLimitError", "ApiUsageLimitError", "ApiInternalServerError",
     "ApiOverloadedError", "ApiConnectionClosedError", "ApiResponseStalledError",
@@ -46,7 +47,12 @@ class InfrastructureFailure(RuntimeError):
         response = getattr(exc, "response", None)
         status = getattr(response, "status_code", getattr(exc, "status_code", None))
         if type(status) is not int or not 100 <= status <= 599:
-            status = None
+            # E2B's SandboxException drops the HTTP status into its message,
+            # for example "413: <html>...Request Entity Too Large...</html>".
+            # Recover it so a deterministic payload limit is not misfiled as
+            # an unknown sandbox failure.
+            match = _http_prefix.match(str(exc))
+            status = int(match.group("status")) if match else None
         headers = getattr(response, "headers", {})
         request = None
         if hasattr(headers, "get"):
@@ -59,6 +65,7 @@ class InfrastructureFailure(RuntimeError):
             # Harbor infers these classes from agent output, not from the
             # E2B command RPC. It cannot tell us which remote host failed.
             component = "agent" if name == "NetworkConnectionError" else "model_gateway"
+        cause_type = "PayloadTooLarge" if status == 413 else name
         retryable = (
             status in (408, 429, 500, 502, 503, 504)
             or isinstance(exc, (ConnectionError, TimeoutError))
@@ -66,11 +73,14 @@ class InfrastructureFailure(RuntimeError):
                 "ConnectError", "ConnectTimeout", "ReadError", "ReadTimeout", "RemoteProtocolError",
                 "WriteError", "WriteTimeout", "PoolTimeout",
             ))
-            or (module == "e2b" and name in ("TimeoutException", "SandboxNotFoundException", "RateLimitException"))
+            or (module == "e2b" and name in (
+                "TimeoutException", "SandboxNotFoundException", "RateLimitException",
+                "SandboxUnreachableException", "SandboxNotRunningException",
+            ))
             or (module == "harbor" and name in _HARBOR_TRANSIENT_ERRORS)
         )
-        return cls(operation, component=component, cause_type=name, retryable=retryable, sandbox=sandbox,
-                   http_status=status, request_id=request)
+        return cls(operation, component=component, cause_type=cause_type, retryable=retryable,
+                   sandbox=sandbox, http_status=status, request_id=request)
 
     def fields(self):
         return {

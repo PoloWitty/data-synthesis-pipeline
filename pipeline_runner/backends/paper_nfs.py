@@ -323,11 +323,11 @@ main()
 
 def digest_command(directory):
     """Shell command that prints the release-compatible tree digest."""
-    from ..packaging.artifacts import MAX_BYTES, MAX_FILES
+    from ..packaging.artifacts import PAPER_MAX_BYTES, PAPER_MAX_FILES
 
     script = (
-        _DIGEST_SCRIPT.replace("__MAX_BYTES__", str(MAX_BYTES))
-        .replace("__MAX_FILES__", str(MAX_FILES))
+        _DIGEST_SCRIPT.replace("__MAX_BYTES__", str(PAPER_MAX_BYTES))
+        .replace("__MAX_FILES__", str(PAPER_MAX_FILES))
     )
     return f"python3 -I - {shlex.quote(str(directory))} <<'PY'\n{script}\nPY"
 
@@ -454,8 +454,57 @@ async def _unmount(environment):
         )
 
 
+async def bind_paper(environment, mount, target):
+    """Bind-mount the read-only NFS paper tree onto a real stage directory.
+
+    Exposing ``inbox/paper`` as a bind mount rather than a symlink ensures
+    standard tools like ``find inbox`` traverse it without ``-L``.
+    """
+    target = str(target)
+    parent = str(PurePosixPath(target).parent)
+    result = await environment.exec(
+        "set -eu; "
+        f"test ! -L {shlex.quote(parent)}; mkdir -p -- {shlex.quote(parent)}; "
+        f"test ! -L {shlex.quote(target)}; "
+        f"if mountpoint -q {shlex.quote(target)}; then umount {shlex.quote(target)}; fi; "
+        f"rm -rf -- {shlex.quote(target)}; "
+        f"install -d -m 0555 -o root -g root {shlex.quote(target)}; "
+        f"mount --bind {shlex.quote(mount)} {shlex.quote(target)}; "
+        f"mount -o remount,ro,bind,nosuid,nodev,noexec {shlex.quote(target)}",
+        cwd="/", user="root", timeout_sec=MOUNT_CHECK_TIMEOUT,
+    )
+    if result.return_code:
+        raise ArtifactError("Could not bind-mount the approved NFS paper into the stage")
+    binds = getattr(environment, "paper_binds", None)
+    if binds is None:
+        binds = set()
+        environment.paper_binds = binds
+    binds.add(target)
+
+
+async def unbind_paper(environment, target):
+    """Unmount a previously created stage bind mount before workspace cleanup."""
+    binds = getattr(environment, "paper_binds", None)
+    target = str(target)
+    if not binds or target not in binds:
+        return
+    binds.discard(target)
+    with suppress(Exception):
+        await environment.exec(
+            "set +e; "
+            f"if mountpoint -q {shlex.quote(target)}; then "
+            f"umount {shlex.quote(target)} 2>/dev/null || "
+            f"umount -l {shlex.quote(target)} 2>/dev/null; "
+            "fi; "
+            f"rmdir {shlex.quote(target)} 2>/dev/null; exit 0",
+            cwd="/", user="root", timeout_sec=MOUNT_CHECK_TIMEOUT,
+        )
+
+
 async def release_paper(environment):
-    """Unmount the paper before its authoring VM is destroyed."""
+    """Unmount any stage bind mounts and the paper before its authoring VM is destroyed."""
+    for target in list(getattr(environment, "paper_binds", ())):
+        await unbind_paper(environment, target)
     mount = getattr(environment, "paper_mount", None)
     environment.paper_mount = None
     environment.paper_verified = None
@@ -483,12 +532,14 @@ __all__ = [
     "PAPER_REFERENCE",
     "PAPER_SCHEMA",
     "PaperNFS",
+    "bind_paper",
     "digest_command",
     "materialize_paper_reference",
     "mount_paper",
     "read_paper_reference",
     "release_paper",
     "standalone_paper_reference",
+    "unbind_paper",
     "validate_server",
     "verify_paper_digest",
     "write_paper_reference",

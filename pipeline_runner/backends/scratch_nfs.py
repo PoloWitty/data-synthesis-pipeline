@@ -1,11 +1,27 @@
 """Durable checkpoint snapshots on the project NFS export.
 
-This module owns a *separate* trusted E2B storage sandbox.  It is not an
-authoring or audit sandbox: no agent, no model credentials and no agent
+This module provides two backends for the same durable snapshot layout.
+:class:`CheckpointNFS` owns a *separate* trusted E2B storage sandbox.  It is not
+an authoring or audit sandbox: no agent, no model credentials and no agent
 workspace are involved.  The VM is created with ``secure=True`` and with
 outbound traffic limited to the NFS server, so it cannot reach the model
 gateway or the public internet.  Nothing here changes the egress policy of
 authoring or audit sandboxes.
+
+:class:`MountedScratchNFS` is for a controller that has already mounted and
+validated the assigned project export.  It writes below a private
+controller-owned parent::
+
+    <export>/x5-controller-scratch-v1/x5-checkpoint-v1/<batch>/<run>/checkpoint.tar
+    <export>/x5-controller-scratch-v1/x5-scratch-v1/<batch>/<run>/scratch.tar
+
+The parent must be 0700 and owned by the controller.  The root-level
+``x5-checkpoint-v1`` and ``x5-scratch-v1`` directories were created by the
+storage VM as root:root 0700, so a non-root controller cannot write or read
+them.  Mounted mode never probes them automatically: old snapshots stay with
+the sandbox backend or must be migrated explicitly into the controller parent.
+It runs the same probe, commit and clean programs locally, without a storage
+sandbox and without an E2B Files API call.
 
 Each snapshot load or save creates its own storage VM and unmounts and
 destroys it when the operation finishes, rather than holding it open for a run.
@@ -44,7 +60,9 @@ default.  It only removes checkpoint/snapshot archives and the matching
 staging files in the checkpoint and legacy scratch namespaces for that batch,
 and removes those UUID directories only when they are empty.  It never
 follows a symlink, never removes unknown files and never touches another
-batch or the export root.
+batch or the export root.  The mounted backend roots the same program at
+``x5-controller-scratch-v1``, so cleanup is confined to that parent and never
+scans the root-level namespaces.
 """
 
 import asyncio
@@ -54,7 +72,11 @@ import json
 import os
 import re
 import shlex
+import stat
+import sys
 from contextlib import asynccontextmanager, suppress
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from ..runtime.failures import InfrastructureFailure, rpc
@@ -64,6 +86,10 @@ CHECKPOINT_NAMESPACE = "x5-checkpoint-v1"
 CHECKPOINT_SNAPSHOT = "checkpoint.tar"
 LEGACY_SCRATCH_NAMESPACE = "x5-scratch-v1"
 LEGACY_SCRATCH_SNAPSHOT = "scratch.tar"
+# Mounted-controller backend: a private parent owned by the controller.  The
+# canonical and legacy namespaces live inside it, so the VM backend's root
+# namespaces (created by root and mode 0700) are neither used nor modified.
+CONTROLLER_SCRATCH_NAMESPACE = "x5-controller-scratch-v1"
 
 # Old names remain importable for callers that still use them.  New code
 # should use the CHECKPOINT_* names.
@@ -159,11 +185,121 @@ def _validate_token(name, value):
     return value
 
 
-def _failure(operation, cause_type, *, retryable, sandbox=None):
+def _snapshot_payload(data):
+    """Validate and copy one checkpoint payload before any storage operation."""
+    if not isinstance(data, (bytes, bytearray)):
+        raise TypeError("checkpoint snapshot must be bytes or bytearray")
+    if not 0 < len(data) <= CHECKPOINT_LIMIT:
+        raise ValueError(f"checkpoint snapshot must be 1..{CHECKPOINT_LIMIT} bytes")
+    return bytes(data)
+
+
+def _failure(operation, cause_type, *, retryable, sandbox=None, component="e2b"):
     return InfrastructureFailure(
-        operation, component="e2b", cause_type=cause_type,
+        operation, component=component, cause_type=cause_type,
         retryable=retryable, sandbox=sandbox,
     )
+
+
+def _nfs_failure(operation, cause_type, *, retryable):
+    return _failure(
+        operation, cause_type, retryable=retryable, component="nfs",
+    )
+
+
+def _fields(stdout):
+    """Decode one program receipt without accepting non-ASCII protocol noise."""
+    if isinstance(stdout, bytes):
+        try:
+            stdout = stdout.decode("ascii")
+        except UnicodeDecodeError:
+            return None
+    return (stdout or "").split()
+
+
+def _parse_probe(stdout, *, sandbox=None, component="e2b"):
+    """Validate a probe receipt and return ``(namespace, snapshot, size)`` or None."""
+    fields = _fields(stdout)
+
+    def fail(cause):
+        raise _failure(
+            "checkpoint.load", cause, retryable=False,
+            sandbox=sandbox, component=component,
+        )
+
+    if fields == ["MISSING"]:
+        return None
+    if fields == ["INVALID"]:
+        fail("SnapshotInvalid")
+    if fields and len(fields) == 2 and fields[0] == "LIMIT" and fields[1].isdigit():
+        fail("SnapshotTooLarge")
+    candidates = {
+        (CHECKPOINT_NAMESPACE, CHECKPOINT_SNAPSHOT),
+        (LEGACY_SCRATCH_NAMESPACE, LEGACY_SCRATCH_SNAPSHOT),
+    }
+    if not fields or len(fields) != 4 or fields[0] != "OK":
+        fail("ProbeProtocol")
+    namespace, snapshot, size_field = fields[1:]
+    if (namespace, snapshot) not in candidates or not size_field.isdigit():
+        fail("ProbeProtocol")
+    size = int(size_field)
+    if not 0 < size <= CHECKPOINT_LIMIT:
+        fail("SnapshotInvalid")
+    return namespace, snapshot, size
+
+
+def _require_commit(exit_code, stdout, digest, size, *, sandbox=None, component="e2b"):
+    """Validate a commit receipt or raise the same classified failure as the VM."""
+    if exit_code == 0:
+        if _fields(stdout) != ["OK", digest, str(size)]:
+            raise _failure(
+                "checkpoint.commit", "CommitProtocol", retryable=False,
+                sandbox=sandbox, component=component,
+            )
+        return
+    # 2 = invalid request, 3 = source/digest/readback mismatch,
+    # 4 = an unsafe path component.  These are deterministic.
+    if exit_code in (2, 3, 4):
+        raise _failure(
+            "checkpoint.commit", "SnapshotRejected", retryable=False,
+            sandbox=sandbox, component=component,
+        )
+    raise _failure(
+        "checkpoint.commit", "CommitFailed", retryable=True,
+        sandbox=sandbox, component=component,
+    )
+
+
+def _parse_clean_report(report, batch, apply, *, sandbox=None, component="e2b"):
+    """Validate the clean report schema shared by the VM and mounted backends."""
+    try:
+        if not isinstance(report, dict):
+            report = json.loads(report)
+    except (TypeError, ValueError, RecursionError):
+        report = None
+    namespaces = report.get("namespaces") if isinstance(report, dict) else None
+    if (
+        not isinstance(report, dict)
+        or report.get("batch") != batch
+        or report.get("apply") is not apply
+        or not all(
+            isinstance(report.get(key), list)
+            for key in ("files", "directories", "skipped", "leftover")
+        )
+        or not isinstance(namespaces, list)
+        or not all(
+            isinstance(item, dict)
+            and item.get("namespace") in (
+                CHECKPOINT_NAMESPACE, LEGACY_SCRATCH_NAMESPACE,
+            )
+            for item in namespaces
+        )
+    ):
+        raise _failure(
+            "checkpoint.clean", "CleanProtocol", retryable=False,
+            sandbox=sandbox, component=component,
+        )
+    return report
 
 
 async def _bounded_rpc(operation, invoke, *, sandbox, timeout):
@@ -681,6 +817,105 @@ _PROBE = _render(_PROBE_SCRIPT)
 _CLEAN = _render(_CLEAN_SCRIPT)
 
 
+def _controller_directory(value):
+    """Create or validate the private, controller-owned checkpoint parent."""
+    try:
+        root = Path(value)
+        if not root.is_absolute():
+            raise ValueError
+        info = os.stat(root, follow_symlinks=False)
+    except (OSError, TypeError, ValueError) as exc:
+        raise ValueError("mounted NFS root must be an existing absolute directory") from exc
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError("mounted NFS root must be an existing absolute directory")
+    directory = root / CONTROLLER_SCRATCH_NAMESPACE
+    try:
+        os.mkdir(directory, 0o700)
+    except FileExistsError:
+        pass
+    except OSError as exc:
+        raise ValueError("cannot create the controller checkpoint directory") from exc
+    try:
+        info = os.stat(directory, follow_symlinks=False)
+    except OSError as exc:
+        raise ValueError("controller checkpoint directory is not accessible") from exc
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+            or info.st_mode & 0o077):
+        raise ValueError(
+            "controller checkpoint directory must be a 0700 directory owned by "
+            "the controller; migrate or remove it explicitly"
+        )
+    return directory
+
+
+async def _run_program(script, *args, timeout, operation):
+    """Run a checkpoint program locally under the same deadline as the VM."""
+    try:
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-I", "-c", script, *(str(arg) for arg in args),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+    except OSError as exc:
+        raise _nfs_failure(operation, type(exc).__name__, retryable=True) from exc
+    try:
+        async with asyncio.timeout(timeout):
+            stdout, _ = await process.communicate()
+    except BaseException as exc:
+        with suppress(Exception):
+            process.kill()
+        with suppress(Exception):
+            await process.wait()
+        if isinstance(exc, TimeoutError):
+            raise _nfs_failure(operation, "ProgramTimeout", retryable=True) from exc
+        raise
+    return process.returncode, stdout
+
+
+def _read_snapshot(root, namespace, batch, run_id, snapshot, size):
+    """Read exactly ``size`` bytes without following any symlinked component."""
+    fds = []
+    try:
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        fds.append(fd)
+        for name in (namespace, batch, run_id):
+            fd = os.open(
+                name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd,
+            )
+            fds.append(fd)
+        fd = os.open(
+            snapshot, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd,
+        )
+        fds.append(fd)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+            raise ValueError("snapshot changed")
+        data = bytearray()
+        while len(data) < size:
+            chunk = os.read(fd, min(1024 * 1024, size - len(data)))
+            if not chunk:
+                raise ValueError("snapshot changed")
+            data.extend(chunk)
+        if os.read(fd, 1):
+            raise ValueError("snapshot changed")
+        return bytes(data)
+    finally:
+        for item in fds:
+            with suppress(OSError):
+                os.close(item)
+
+
+def _stage_local(path, data):
+    """Write a private, fsynced staging copy for the local commit program."""
+    fd = os.open(
+        path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600,
+    )
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
 class CheckpointNFS:
     """Per-batch checkpoint snapshots via short-lived, dedicated storage sandboxes.
 
@@ -724,34 +959,10 @@ class CheckpointNFS:
                     "checkpoint.clean", "CleanFailed", retryable=False,
                     sandbox=storage.sandbox.sandbox_id,
                 )
-            try:
-                report = json.loads(result.stdout)
-            except (TypeError, ValueError, RecursionError):
-                raise _failure(
-                    "checkpoint.clean", "CleanProtocol", retryable=False,
-                    sandbox=storage.sandbox.sandbox_id,
-                )
-            if not isinstance(report, dict) or report.get("batch") != self.batch:
-                raise _failure(
-                    "checkpoint.clean", "CleanProtocol", retryable=False,
-                    sandbox=storage.sandbox.sandbox_id,
-                )
-            namespaces = report.get("namespaces")
-            if report.get("apply") is not apply or not all(
-                isinstance(report.get(key), list)
-                for key in ("files", "directories", "skipped", "leftover")
-            ) or not isinstance(namespaces, list) or not all(
-                isinstance(item, dict)
-                and item.get("namespace") in (
-                    CHECKPOINT_NAMESPACE, LEGACY_SCRATCH_NAMESPACE,
-                )
-                for item in namespaces
-            ):
-                raise _failure(
-                    "checkpoint.clean", "CleanProtocol", retryable=False,
-                    sandbox=storage.sandbox.sandbox_id,
-                )
-            return report
+            return _parse_clean_report(
+                result.stdout, self.batch, apply,
+                sandbox=storage.sandbox.sandbox_id,
+            )
         finally:
             await storage.close()
 
@@ -766,40 +977,10 @@ class CheckpointNFS:
                 "checkpoint.load", "ProbeFailed", retryable=True,
                 sandbox=sandbox.sandbox_id,
             )
-        fields = (result.stdout or "").split()
-        if fields == ["MISSING"]:
+        found = _parse_probe(result.stdout, sandbox=sandbox.sandbox_id)
+        if found is None:
             return None
-        if fields == ["INVALID"]:
-            raise _failure(
-                "checkpoint.load", "SnapshotInvalid", retryable=False,
-                sandbox=sandbox.sandbox_id,
-            )
-        if len(fields) == 2 and fields[0] == "LIMIT" and fields[1].isdigit():
-            raise _failure(
-                "checkpoint.load", "SnapshotTooLarge", retryable=False,
-                sandbox=sandbox.sandbox_id,
-            )
-        candidates = {
-            (CHECKPOINT_NAMESPACE, CHECKPOINT_SNAPSHOT),
-            (LEGACY_SCRATCH_NAMESPACE, LEGACY_SCRATCH_SNAPSHOT),
-        }
-        if len(fields) != 4 or fields[0] != "OK":
-            raise _failure(
-                "checkpoint.load", "ProbeProtocol", retryable=False,
-                sandbox=sandbox.sandbox_id,
-            )
-        namespace, snapshot, size_field = fields[1:]
-        if (namespace, snapshot) not in candidates or not size_field.isdigit():
-            raise _failure(
-                "checkpoint.load", "ProbeProtocol", retryable=False,
-                sandbox=sandbox.sandbox_id,
-            )
-        size = int(size_field)
-        if not 0 < size <= CHECKPOINT_LIMIT:
-            raise _failure(
-                "checkpoint.load", "SnapshotInvalid", retryable=False,
-                sandbox=sandbox.sandbox_id,
-            )
+        namespace, snapshot, size = found
 
         path = f"{MOUNT_DIR}/{namespace}/{self.batch}/{run_id}/{snapshot}"
         stream = await _bounded_rpc(
@@ -863,23 +1044,8 @@ class CheckpointNFS:
                     sandbox, f"set +e; rm -rf -- {shlex.quote(directory)}",
                     timeout=SANDBOX_CLEANUP_TIMEOUT,
                 )
-        if result.exit_code == 0:
-            fields = (result.stdout or "").split()
-            if fields != ["OK", digest, str(len(data))]:
-                raise _failure(
-                    "checkpoint.commit", "CommitProtocol", retryable=False,
-                    sandbox=sandbox.sandbox_id,
-                )
-            return
-        # 2 = invalid request, 3 = source/digest/readback mismatch,
-        # 4 = an unsafe path component.  These are deterministic.
-        if result.exit_code in (2, 3, 4):
-            raise _failure(
-                "checkpoint.commit", "SnapshotRejected", retryable=False,
-                sandbox=sandbox.sandbox_id,
-            )
-        raise _failure(
-            "checkpoint.commit", "CommitFailed", retryable=True,
+        _require_commit(
+            result.exit_code, result.stdout, digest, len(data),
             sandbox=sandbox.sandbox_id,
         )
 
@@ -1024,11 +1190,7 @@ class _Stash:
             await storage.close()
 
     async def save(self, data):
-        if not isinstance(data, (bytes, bytearray)):
-            raise TypeError("checkpoint snapshot must be bytes or bytearray")
-        if not 0 < len(data) <= CHECKPOINT_LIMIT:
-            raise ValueError(f"checkpoint snapshot must be 1..{CHECKPOINT_LIMIT} bytes")
-        payload = bytes(data)
+        payload = _snapshot_payload(data)
         storage = _Storage(self._owner)
         try:
             await storage.open()
@@ -1098,13 +1260,109 @@ class _Storage:
             )
 
 
+class MountedScratchNFS:
+    """Checkpoint snapshots through a controller-mounted project NFS root.
+
+    ``root`` must already be the assigned export's mount point, validated by
+    the caller.  Checkpoints live under a private controller-owned parent::
+
+        <root>/x5-controller-scratch-v1/x5-checkpoint-v1/<batch>/<run>/checkpoint.tar
+        <root>/x5-controller-scratch-v1/x5-scratch-v1/<batch>/<run>/scratch.tar
+
+    The parent must be 0700 and owned by the controller; an existing entry with
+    another owner or wider mode is rejected, never chmodded or followed.  This
+    backend never touches the root-level ``x5-checkpoint-v1`` or
+    ``x5-scratch-v1`` namespaces created by the storage VM, never mounts
+    anything, never creates a storage sandbox and never calls the E2B Files
+    API.  ``session(run_id)`` is lazy; ``load()`` and ``save()`` invoke the
+    same bounded probe and commit programs as :class:`CheckpointNFS` directly
+    on this host.  Old root-owned snapshots are not read automatically: pin
+    the sandbox backend for them or migrate them explicitly into this parent.
+    """
+
+    def __init__(self, root, batch):
+        self.batch = validate_batch(batch)
+        self.directory = _controller_directory(root)
+        self.root = self.directory.parent
+
+    @asynccontextmanager
+    async def session(self, run_id):
+        yield _MountedStash(self, validate_run_id(run_id))
+
+    async def clean(self, *, apply=False):
+        """Remove this batch under the controller parent, or preview it."""
+        if type(apply) is not bool:
+            raise TypeError("apply must be a bool")
+        exit_code, stdout = await _run_program(
+            _CLEAN, self.directory, self.batch, "1" if apply else "0",
+            timeout=CLEAN_TIMEOUT, operation="checkpoint.clean",
+        )
+        if exit_code:
+            raise _nfs_failure("checkpoint.clean", "CleanFailed", retryable=False)
+        return _parse_clean_report(stdout, self.batch, apply, component="nfs")
+
+    async def _load(self, run_id):
+        exit_code, stdout = await _run_program(
+            _PROBE, self.directory, self.batch, run_id, CHECKPOINT_LIMIT,
+            timeout=PROBE_TIMEOUT, operation="checkpoint.load",
+        )
+        if exit_code:
+            raise _nfs_failure("checkpoint.load", "ProbeFailed", retryable=True)
+        found = _parse_probe(stdout, component="nfs")
+        if found is None:
+            return None
+        namespace, snapshot, size = found
+        try:
+            async with asyncio.timeout(READ_TIMEOUT):
+                return await asyncio.to_thread(
+                    _read_snapshot, self.directory, namespace, self.batch,
+                    run_id, snapshot, size,
+                )
+        except TimeoutError as exc:
+            raise _nfs_failure("checkpoint.load", "ReadTimeout", retryable=True) from exc
+        except OSError as exc:
+            raise _nfs_failure("checkpoint.load", "SnapshotInvalid", retryable=False) from exc
+        except ValueError as exc:
+            raise _nfs_failure("checkpoint.load", "SnapshotCorrupt", retryable=False) from exc
+
+    async def _save(self, run_id, data):
+        digest = hashlib.sha256(data).hexdigest()
+        staging = f".{CHECKPOINT_SNAPSHOT}.{uuid4().hex}.tmp"
+        with TemporaryDirectory(prefix="x5-checkpoint-") as directory:
+            source = Path(directory) / CHECKPOINT_SNAPSHOT
+            try:
+                await asyncio.to_thread(_stage_local, source, data)
+            except OSError as exc:
+                raise _nfs_failure("checkpoint.save", "StageFailed", retryable=True) from exc
+            exit_code, stdout = await _run_program(
+                _COMMIT, source, self.directory, self.batch, run_id,
+                len(data), digest, staging,
+                timeout=COMMAND_TIMEOUT, operation="checkpoint.commit",
+            )
+        _require_commit(exit_code, stdout, digest, len(data), component="nfs")
+
+
+class _MountedStash:
+    def __init__(self, owner, run_id):
+        self._owner = owner
+        self.run_id = run_id
+
+    async def load(self):
+        return await self._owner._load(self.run_id)
+
+    async def save(self, data):
+        await self._owner._save(self.run_id, _snapshot_payload(data))
+
+
 __all__ = [
     "CHECKPOINT_LIMIT",
     "CHECKPOINT_NAMESPACE",
     "CHECKPOINT_SNAPSHOT",
+    "CONTROLLER_SCRATCH_NAMESPACE",
     "CheckpointNFS",
     "LEGACY_SCRATCH_NAMESPACE",
     "LEGACY_SCRATCH_SNAPSHOT",
+    "MountedScratchNFS",
     "SCRATCH_LIMIT",
     "SCRATCH_NAMESPACE",
     "SCRATCH_SNAPSHOT",

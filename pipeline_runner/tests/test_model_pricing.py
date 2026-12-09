@@ -3,7 +3,10 @@ import unittest
 from datetime import UTC, datetime
 from unittest.mock import patch
 
-from pipeline_runner.backends.model_pricing import is_peak, managed_settings
+from pipeline_runner.backends.model_pricing import (
+    DEFAULT_PRICES, DEEPSEEK_FLASH, is_peak, managed_settings, managed_settings_for,
+    price_for,
+)
 
 
 class ModelPricingTest(unittest.TestCase):
@@ -25,6 +28,23 @@ class ModelPricingTest(unittest.TestCase):
         self.assertEqual(rates, {
             "input": 0.30, "output": 1.20, "cacheRead": 0.006, "cacheWrite": 0.0,
         })
+
+    def test_deepseek_flash_aliases_share_rates(self):
+        self.assertIs(DEFAULT_PRICES["deepseek-flash"], DEEPSEEK_FLASH)
+        with patch.dict(os.environ, {"X5_MODEL_PRICES": ""}):
+            self.assertIs(price_for("deepseek-v4.1-flash"), DEEPSEEK_FLASH)
+            settings = managed_settings_for(
+                ["deepseek-flash", "deepseek-v4-pro"],
+                datetime(2026, 11, 21, 9, 0, tzinfo=UTC),
+            )
+        self.assertEqual(
+            settings["modelPricing"]["overrides"]["deepseek-flash"],
+            {"input": 0.15, "output": 0.60, "cacheRead": 0.003, "cacheWrite": 0.0},
+        )
+        self.assertEqual(
+            settings["modelPricing"]["overrides"]["deepseek-v4-pro"],
+            {"input": 0.66, "output": 1.98, "cacheRead": 0.022, "cacheWrite": 0.0},
+        )
 
     def test_peak_windows_are_utc_weekdays(self):
         self.assertTrue(is_peak(datetime(2026, 11, 20, 1, 0, tzinfo=UTC)))

@@ -1365,7 +1365,7 @@
             "type": "loki",
             "uid": "x5-loki"
           },
-          "expr": "sum by (stage_cn, stage_order) (count_over_time({job=\"x5-pipeline\"} | json event, capability, stage | __error__=\"\" | event=\"execution_started\" | capability=~`${capability:regex}` | label_format stage_cn=`{{ if eq .stage \"data-qualification\" }}数据准入{{ else if eq .stage \"task-construction\" }}任务构造{{ else if eq .stage \"verifier-authoring\" }}验证器编写{{ else if eq .stage \"reward-hack-audit\" }}评分审计{{ else if eq .stage \"authoring\" }}编写沙箱{{ else }}{{ .stage }}{{ end }}` | label_format stage_order=`{{ if eq .stage \"data-qualification\" }}1{{ else if eq .stage \"task-construction\" }}2{{ else if eq .stage \"verifier-authoring\" }}3{{ else if eq .stage \"reward-hack-audit\" }}4{{ else }}9{{ end }}` [$__range]))",
+          "expr": "sum by (stage_cn, stage_order) (count_over_time({job=\"x5-pipeline\"} | json event, capability, stage | __error__=\"\" | event=\"execution_started\" | capability=~`${capability:regex}` | label_format stage_cn=`{{ if eq .stage \"data-qualification\" }}数据准入{{ else if eq .stage \"task-construction\" }}任务构造{{ else if eq .stage \"blind-solve\" }}盲算试做{{ else if eq .stage \"spec-reconcile\" }}对账定稿{{ else if eq .stage \"verifier-authoring\" }}验证器打包{{ else if eq .stage \"reward-hack-audit\" }}评分审计{{ else if eq .stage \"authoring\" }}编写沙箱{{ else }}{{ .stage }}{{ end }}` | label_format stage_order=`{{ if eq .stage \"data-qualification\" }}1{{ else if eq .stage \"task-construction\" }}2{{ else if eq .stage \"blind-solve\" }}3{{ else if eq .stage \"spec-reconcile\" }}4{{ else if eq .stage \"verifier-authoring\" }}5{{ else if eq .stage \"reward-hack-audit\" }}6{{ else }}9{{ end }}` [$__range]))",
           "queryType": "instant",
           "legendFormat": "{{stage_cn}}",
           "editorMode": "code"
@@ -1468,7 +1468,7 @@
             "type": "loki",
             "uid": "x5-loki"
           },
-          "expr": "sum by (stage_cn) (count_over_time({job=\"x5-pipeline\"} | json event, capability, stage, decision | __error__=\"\" | event=\"stage_decision\" | decision=~\"accept|accept_scoped\" | capability=~`${capability:regex}` | label_format stage_cn=`{{ if eq .stage \"data-qualification\" }}数据准入{{ else if eq .stage \"task-construction\" }}任务构造{{ else if eq .stage \"verifier-authoring\" }}验证器编写{{ else if eq .stage \"reward-hack-audit\" }}评分审计{{ else if eq .stage \"authoring\" }}编写沙箱{{ else }}{{ .stage }}{{ end }}` [$__range]))",
+          "expr": "sum by (stage_cn) (count_over_time({job=\"x5-pipeline\"} | json event, capability, stage, decision | __error__=\"\" | event=\"stage_decision\" | decision=~\"accept|accept_scoped\" | capability=~`${capability:regex}` | label_format stage_cn=`{{ if eq .stage \"data-qualification\" }}数据准入{{ else if eq .stage \"task-construction\" }}任务构造{{ else if eq .stage \"blind-solve\" }}盲算试做{{ else if eq .stage \"spec-reconcile\" }}对账定稿{{ else if eq .stage \"verifier-authoring\" }}验证器打包{{ else if eq .stage \"reward-hack-audit\" }}评分审计{{ else if eq .stage \"authoring\" }}编写沙箱{{ else }}{{ .stage }}{{ end }}` [$__range]))",
           "queryType": "instant",
           "legendFormat": "{{stage_cn}}",
           "editorMode": "code"
@@ -1479,7 +1479,7 @@
             "type": "loki",
             "uid": "x5-loki"
           },
-          "expr": "sum by (stage_cn) (count_over_time({job=\"x5-pipeline\"} | json event, capability, stage, decision | __error__=\"\" | event=\"stage_decision\" | decision=\"ready\" | capability=~`${capability:regex}` | label_format stage_cn=`{{ if eq .stage \"data-qualification\" }}数据准入{{ else if eq .stage \"task-construction\" }}任务构造{{ else if eq .stage \"verifier-authoring\" }}验证器编写{{ else if eq .stage \"reward-hack-audit\" }}评分审计{{ else if eq .stage \"authoring\" }}编写沙箱{{ else }}{{ .stage }}{{ end }}` [$__range]))",
+          "expr": "sum by (stage_cn) (count_over_time({job=\"x5-pipeline\"} | json event, capability, stage, decision | __error__=\"\" | event=\"stage_decision\" | decision=\"ready\" | capability=~`${capability:regex}` | label_format stage_cn=`{{ if eq .stage \"data-qualification\" }}数据准入{{ else if eq .stage \"task-construction\" }}任务构造{{ else if eq .stage \"blind-solve\" }}盲算试做{{ else if eq .stage \"spec-reconcile\" }}对账定稿{{ else if eq .stage \"verifier-authoring\" }}验证器打包{{ else if eq .stage \"reward-hack-audit\" }}评分审计{{ else if eq .stage \"authoring\" }}编写沙箱{{ else }}{{ .stage }}{{ end }}` [$__range]))",
           "queryType": "instant",
           "legendFormat": "{{stage_cn}}",
           "editorMode": "code"
@@ -1490,7 +1490,7 @@
             "type": "loki",
             "uid": "x5-loki"
           },
-          "expr": "sum by (stage_cn) (count_over_time({job=\"x5-pipeline\"} | json event, capability, stage, decision | __error__=\"\" | event=\"stage_decision\" | decision=\"pass\" | capability=~`${capability:regex}` | label_format stage_cn=`{{ if eq .stage \"data-qualification\" }}数据准入{{ else if eq .stage \"task-construction\" }}任务构造{{ else if eq .stage \"verifier-authoring\" }}验证器编写{{ else if eq .stage \"reward-hack-audit\" }}评分审计{{ else if eq .stage \"authoring\" }}编写沙箱{{ else }}{{ .stage }}{{ end }}` [$__range]))",
+          "expr": "sum by (stage_cn) (count_over_time({job=\"x5-pipeline\"} | json event, capability, stage, decision | __error__=\"\" | event=\"stage_decision\" | decision=\"pass\" | capability=~`${capability:regex}` | label_format stage_cn=`{{ if eq .stage \"data-qualification\" }}数据准入{{ else if eq .stage \"task-construction\" }}任务构造{{ else if eq .stage \"blind-solve\" }}盲算试做{{ else if eq .stage \"spec-reconcile\" }}对账定稿{{ else if eq .stage \"verifier-authoring\" }}验证器打包{{ else if eq .stage \"reward-hack-audit\" }}评分审计{{ else if eq .stage \"authoring\" }}编写沙箱{{ else }}{{ .stage }}{{ end }}` [$__range]))",
           "queryType": "instant",
           "legendFormat": "{{stage_cn}}",
           "editorMode": "code"
@@ -1501,7 +1501,7 @@
             "type": "loki",
             "uid": "x5-loki"
           },
-          "expr": "sum by (stage_cn) (count_over_time({job=\"x5-pipeline\"} | json event, capability, stage, decision | __error__=\"\" | event=\"stage_decision\" | decision=\"fail\" | capability=~`${capability:regex}` | label_format stage_cn=`{{ if eq .stage \"data-qualification\" }}数据准入{{ else if eq .stage \"task-construction\" }}任务构造{{ else if eq .stage \"verifier-authoring\" }}验证器编写{{ else if eq .stage \"reward-hack-audit\" }}评分审计{{ else if eq .stage \"authoring\" }}编写沙箱{{ else }}{{ .stage }}{{ end }}` [$__range]))",
+          "expr": "sum by (stage_cn) (count_over_time({job=\"x5-pipeline\"} | json event, capability, stage, decision | __error__=\"\" | event=\"stage_decision\" | decision=\"fail\" | capability=~`${capability:regex}` | label_format stage_cn=`{{ if eq .stage \"data-qualification\" }}数据准入{{ else if eq .stage \"task-construction\" }}任务构造{{ else if eq .stage \"blind-solve\" }}盲算试做{{ else if eq .stage \"spec-reconcile\" }}对账定稿{{ else if eq .stage \"verifier-authoring\" }}验证器打包{{ else if eq .stage \"reward-hack-audit\" }}评分审计{{ else if eq .stage \"authoring\" }}编写沙箱{{ else }}{{ .stage }}{{ end }}` [$__range]))",
           "queryType": "instant",
           "legendFormat": "{{stage_cn}}",
           "editorMode": "code"
@@ -1512,7 +1512,7 @@
             "type": "loki",
             "uid": "x5-loki"
           },
-          "expr": "sum by (stage_cn) (count_over_time({job=\"x5-pipeline\"} | json event, capability, stage, decision | __error__=\"\" | event=\"stage_decision\" | decision=~\"reject|blocked\" | capability=~`${capability:regex}` | label_format stage_cn=`{{ if eq .stage \"data-qualification\" }}数据准入{{ else if eq .stage \"task-construction\" }}任务构造{{ else if eq .stage \"verifier-authoring\" }}验证器编写{{ else if eq .stage \"reward-hack-audit\" }}评分审计{{ else if eq .stage \"authoring\" }}编写沙箱{{ else }}{{ .stage }}{{ end }}` [$__range]))",
+          "expr": "sum by (stage_cn) (count_over_time({job=\"x5-pipeline\"} | json event, capability, stage, decision | __error__=\"\" | event=\"stage_decision\" | decision=~\"reject|blocked\" | capability=~`${capability:regex}` | label_format stage_cn=`{{ if eq .stage \"data-qualification\" }}数据准入{{ else if eq .stage \"task-construction\" }}任务构造{{ else if eq .stage \"blind-solve\" }}盲算试做{{ else if eq .stage \"spec-reconcile\" }}对账定稿{{ else if eq .stage \"verifier-authoring\" }}验证器打包{{ else if eq .stage \"reward-hack-audit\" }}评分审计{{ else if eq .stage \"authoring\" }}编写沙箱{{ else }}{{ .stage }}{{ end }}` [$__range]))",
           "queryType": "instant",
           "legendFormat": "{{stage_cn}}",
           "editorMode": "code"
@@ -1693,7 +1693,7 @@
             "type": "loki",
             "uid": "x5-loki"
           },
-          "expr": "sum by (stage_cn, cause_type) (count_over_time({job=\"x5-pipeline\"} | json event, capability, stage, cause_type | __error__=\"\" | event=\"stage_retry_scheduled\" | capability=~`${capability:regex}` | label_format stage_cn=`{{ if eq .stage \"data-qualification\" }}数据准入{{ else if eq .stage \"task-construction\" }}任务构造{{ else if eq .stage \"verifier-authoring\" }}验证器编写{{ else if eq .stage \"reward-hack-audit\" }}评分审计{{ else if eq .stage \"authoring\" }}编写沙箱{{ else }}{{ .stage }}{{ end }}` [$__range]))",
+          "expr": "sum by (stage_cn, cause_type) (count_over_time({job=\"x5-pipeline\"} | json event, capability, stage, cause_type | __error__=\"\" | event=\"stage_retry_scheduled\" | capability=~`${capability:regex}` | label_format stage_cn=`{{ if eq .stage \"data-qualification\" }}数据准入{{ else if eq .stage \"task-construction\" }}任务构造{{ else if eq .stage \"blind-solve\" }}盲算试做{{ else if eq .stage \"spec-reconcile\" }}对账定稿{{ else if eq .stage \"verifier-authoring\" }}验证器打包{{ else if eq .stage \"reward-hack-audit\" }}评分审计{{ else if eq .stage \"authoring\" }}编写沙箱{{ else }}{{ .stage }}{{ end }}` [$__range]))",
           "queryType": "instant",
           "legendFormat": "",
           "editorMode": "code"
@@ -2082,7 +2082,7 @@
             "type": "loki",
             "uid": "x5-loki"
           },
-          "expr": "sum by (run_id, capability, stage_short) (count_over_time({job=\"x5-pipeline\"} | json event, run_id, capability, stage | __error__=\"\" | event=\"agent_progress\" | capability=~`${capability:regex}` | label_format stage_short=`{{ if eq .stage \"data-qualification\" }}准入{{ else if eq .stage \"task-construction\" }}构造{{ else if eq .stage \"verifier-authoring\" }}验证器{{ else if eq .stage \"reward-hack-audit\" }}审计{{ else }}{{ .stage }}{{ end }}` [10m]))",
+          "expr": "sum by (run_id, capability, stage_short) (count_over_time({job=\"x5-pipeline\"} | json event, run_id, capability, stage | __error__=\"\" | event=\"agent_progress\" | capability=~`${capability:regex}` | label_format stage_short=`{{ if eq .stage \"data-qualification\" }}准入{{ else if eq .stage \"task-construction\" }}构造{{ else if eq .stage \"blind-solve\" }}盲算{{ else if eq .stage \"spec-reconcile\" }}对账{{ else if eq .stage \"verifier-authoring\" }}打包{{ else if eq .stage \"reward-hack-audit\" }}审计{{ else }}{{ .stage }}{{ end }}` [10m]))",
           "queryType": "instant",
           "legendFormat": "",
           "editorMode": "code"

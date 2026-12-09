@@ -15,7 +15,9 @@ from pipeline_runner.backends.rollout import (
     BAND_MIN,
     RolloutCalibrator,
     _TaskFailure,
+    _build_error_detail,
     _materialize,
+    _rewrite_run,
     build_harbor_command,
     compact_feedback,
     inspect_task,
@@ -56,15 +58,26 @@ network_mode = "no-network"
 """
 
 DOCKERFILE = """\
-FROM python:3.12-slim
-RUN useradd --create-home --shell /bin/bash agent
+FROM ubuntu:22.04
+RUN apt-get update && apt-get install -y --no-install-recommends jq python3 python3-pip && rm -rf /var/lib/apt/lists/*
+RUN python3 -m pip install example-package
+RUN id -u agent >/dev/null 2>&1 || useradd --create-home --shell /bin/bash agent
 WORKDIR /app
 COPY data/ /app/data/
-RUN apt-get update && apt-get install -y --no-install-recommends jq
-RUN python3 -m pip install example-package
+RUN mkdir -p /app && chown -R agent:agent /app /home/agent && chmod -R a+rX /app/data
 USER agent
 WORKDIR /app
 """
+
+CANONICAL_HEADER = (
+    "FROM ubuntu:22.04\n"
+    "RUN id -u agent >/dev/null 2>&1 || useradd --create-home --shell /bin/bash agent\n"
+)
+CANONICAL_TAIL = (
+    "RUN mkdir -p /app && chown -R agent:agent /app /home/agent "
+    "&& ([ ! -d /app/data ] || chmod -R a+rX /app/data)\n"
+    "USER agent\n"
+)
 
 
 def make_task(root: Path, *, category="data-analysis", difficulty="medium",
@@ -247,7 +260,7 @@ class CalibrationCase(unittest.IsolatedAsyncioTestCase):
             sandbox.kill.assert_awaited_once()
 
     async def test_five_valid_rewards_in_band_pass(self):
-        self.spec = {"rewards": [BAND_MIN, BAND_MAX, 0.5, 0.5, 0.5]}
+        self.spec = {"rewards": [0.3, 0.4, 0.5, 0.6, 0.7]}
         report = await self.run_calibration()
         self.assertEqual(report["verdict"], "pass")
         self.assertEqual(report["reason"], "calibration_passed")
@@ -255,15 +268,21 @@ class CalibrationCase(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(report["all_valid"])
         self.assertAlmostEqual(report["mean_reward"], 0.5)
         self.assertAlmostEqual(report["reward"], 0.5)
+        self.assertAlmostEqual(report["max_reward"], 0.7)
         self.assertTrue(report["in_band"])
+        self.assertEqual(report["band"], {"min": BAND_MIN, "max": BAND_MAX})
         self.assertEqual(report["findings"], [])
         self.assertEqual(report["package_sha256"], release_digest(self.task))
         self.assertEqual(self.report(), report)
         self.assertIn("Calibration passed", report["feedback"])
+        self.assertIn("mean 0.5 in [0.3, 0.8]", report["feedback"])
         self.assertEqual(report["reward_spec"]["source"], "verifier/reward.txt")
         feedback = compact_feedback(report)
         self.assertEqual(feedback["kind"], "difficulty-calibration-feedback")
         self.assertEqual(feedback["mean_reward"], report["mean_reward"])
+        self.assertEqual(feedback["max_reward"], report["max_reward"])
+        self.assertTrue(feedback["all_valid"])
+        self.assertTrue(feedback["in_band"])
         self.assertEqual(feedback["package_sha256"], report["package_sha256"])
         self.assertEqual(feedback["findings"], [])
         command = self.commands[0]
@@ -276,12 +295,60 @@ class CalibrationCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.envs[0]["X5_E2B_POOL"], "pilot")
 
     async def test_band_boundaries_are_inclusive(self):
-        for reward in (BAND_MIN, BAND_MAX):
-            self.spec = {"rewards": [reward] * 5}
-            await self.run_calibration()
-            report = self.report()
-            self.assertEqual(report["verdict"], "pass", reward)
-            self.assertAlmostEqual(report["mean_reward"], reward)
+        cases = {
+            "lower": ([0.7, 0.2, 0.2, 0.2, 0.2], BAND_MIN),
+            "upper": ([BAND_MAX] * 5, BAND_MAX),
+            "upper_with_one_reward_above": ([0.81, 0.8, 0.8, 0.8, 0.79], BAND_MAX),
+        }
+        for name, (rewards, expected_mean) in cases.items():
+            with self.subTest(boundary=name):
+                self.spec = {"rewards": rewards}
+                await self.run_calibration()
+                report = self.report()
+                self.assertEqual(report["verdict"], "pass", rewards)
+                self.assertAlmostEqual(report["mean_reward"], expected_mean)
+                self.assertTrue(report["in_band"])
+
+    async def test_decimal_mean_gate_squeezes_both_band_endpoints(self):
+        cases = {
+            "below_lower": ([1.0] + [0.124999999875] * 4, False, "mean_below_band"),
+            "above_lower": ([1.0] + [0.125000000125] * 4, True, "calibration_passed"),
+            "below_upper": ([1.0] + [0.749999999875] * 4, True, "calibration_passed"),
+            "above_upper": ([1.0] + [0.750000000125] * 4, False, "mean_above_band"),
+        }
+        for name, (rewards, expected_in_band, expected_reason) in cases.items():
+            with self.subTest(case=name):
+                self.spec = {"rewards": rewards}
+                await self.run_calibration()
+                report = self.report()
+                self.assertEqual(report["in_band"], expected_in_band)
+                self.assertEqual(report["reason"], expected_reason)
+                self.assertEqual(report["verdict"], "pass" if expected_in_band else "fail")
+                # The displayed mean keeps its nine-decimal rounding, which can
+                # look exactly at the endpoint even when the exact gate rejects it.
+                self.assertIn(report["mean_reward"], (BAND_MIN, BAND_MAX))
+
+    async def test_mean_below_band_fails_even_with_a_perfect_reward(self):
+        self.spec = {"rewards": [1.0, 0, 0, 0, 0]}
+        report = await self.run_calibration()
+        self.assertEqual(report["verdict"], "fail")
+        self.assertEqual(report["reason"], "mean_below_band")
+        self.assertEqual(report["findings"][0]["id"], "calibration-mean-below-band")
+
+    async def test_all_five_rewards_must_be_valid(self):
+        self.spec = {
+            "rewards": [0.9, 0.9, None, 0.5, 0.5],
+            "exceptions": [None, None, "RewardFileNotFoundError", None, None],
+            "reward_valid": [True, True, False, True, True],
+        }
+        report = await self.run_calibration()
+        self.assertEqual(report["verdict"], "fail")
+        self.assertEqual(report["reason"], "invalid_rewards")
+        self.assertEqual(report["valid_rewards"], 4)
+        self.assertFalse(report["all_valid"])
+        self.assertIsNone(report["mean_reward"])
+        self.assertAlmostEqual(report["max_reward"], 0.9)
+        self.assertEqual(report["findings"][0]["id"], "calibration-invalid-rewards")
 
     async def test_above_band_is_too_easy(self):
         self.spec = {"rewards": [1, 1, 1, 1, 0.8]}
@@ -291,6 +358,23 @@ class CalibrationCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["failure_kind"], "task")
         self.assertEqual(report["findings"][0]["id"], "calibration-mean-above-band")
         self.assertIn("not challenged", report["findings"][0]["issue"])
+
+    def test_compact_feedback_reads_a_legacy_report_without_reclassifying_it(self):
+        legacy = {
+            "schema_version": 1,
+            "kind": "difficulty-calibration",
+            "verdict": "pass",
+            "reason": "calibration_passed",
+            "band": {"min": 0.1, "max": 0.9},
+            "rewards": [0.7, 0.8, 0.75, 0.75, 0.75],
+            "mean_reward": 0.75,
+            "trials": [],
+        }
+        feedback = compact_feedback(legacy)
+        self.assertEqual(feedback["verdict"], "pass")
+        self.assertEqual(feedback["band"], {"min": 0.1, "max": 0.9})
+        self.assertIsNone(feedback["max_reward"])
+        self.assertEqual(feedback["rewards"], legacy["rewards"])
 
     async def test_feedback_carries_solver_trace_and_answer(self):
         self.spec = {
@@ -528,6 +612,24 @@ class CalibrationCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.component, "e2b")
         self.assertTrue(caught.exception.retryable)
 
+    async def test_native_template_requests_the_rollout_resources(self):
+        config, shared = inspect_task(self.task)
+        plan = plan_template(self.task, config, shared)
+        calibrator = RolloutCalibrator(model=CALIBRATION_MODEL, base_template="base-test", pool="pilot")
+        self.work.mkdir()
+        with (
+            patch.dict(os.environ, {"E2B_API_KEY": "test-key"}),
+            patch("pipeline_runner.backends.rollout._template_builder"),
+            patch("e2b.AsyncTemplate.build", new_callable=AsyncMock) as build,
+        ):
+            build.return_value = SimpleNamespace(template_id="built-template")
+            info = await calibrator._template(self.task, plan, release_digest(self.task), self.work)
+
+        options = build.await_args.kwargs
+        self.assertEqual((options["cpu_count"], options["memory_mb"], options["min_free_disk_mb"]),
+                         (2, 4096, 10240))
+        self.assertEqual(info["storage_mb"], 10240)
+
     async def test_missing_credentials_is_infrastructure(self):
         calibrator = RolloutCalibrator(
             model=CALIBRATION_MODEL, template_id=self.template_id,
@@ -552,6 +654,30 @@ class TemplatePlanCase(unittest.TestCase):
         config, shared = inspect_task(task)
         return config, plan_template(task, config, shared)
 
+    def test_easy_difficulty_uses_hard_only_calibration_hint(self):
+        task = make_task(self.root, difficulty="easy")
+        with self.assertRaises(_TaskFailure) as caught:
+            self.inspect(task)
+        self.assertEqual(
+            caught.exception.findings[0]["action"],
+            "Calibrate the selected candidate.",
+        )
+
+    def test_medium_difficulty_remains_directly_calibratable(self):
+        task = make_task(self.root, difficulty="medium")
+        config, plan = self.inspect(task)
+        self.assertEqual(config["metadata"]["difficulty"], "medium")
+        self.assertEqual(plan["user"], "agent")
+
+    def test_resource_floor_preserves_larger_explicit_requests(self):
+        task = make_task(self.root)
+        config, shared = inspect_task(task)
+        plan = plan_template(task, config, shared)
+        self.assertEqual((plan["cpus"], plan["memory_mb"], plan["storage_mb"]), (2, 4096, 10240))
+        config["environment"].update(cpus=4, memory_mb=8192, storage_mb=16384)
+        plan = plan_template(task, config, shared)
+        self.assertEqual((plan["cpus"], plan["memory_mb"], plan["storage_mb"]), (4, 8192, 16384))
+
     def test_replays_and_resolves_environment_sources(self):
         task = make_task(self.root)
         _, plan = self.inspect(task)
@@ -568,7 +694,7 @@ class TemplatePlanCase(unittest.TestCase):
         self.assertTrue(any("id -u agent" in cmd for cmd in runs))
 
     def test_missing_copy_source_is_task_failure(self):
-        dockerfile = "FROM python:3.12-slim\nCOPY nope/ /app/nope/\nUSER agent\n"
+        dockerfile = CANONICAL_HEADER + "COPY nope/ /app/nope/\n" + CANONICAL_TAIL
         task = make_task(self.root, dockerfile=dockerfile)
         with self.assertRaises(_TaskFailure) as caught:
             self.inspect(task)
@@ -576,11 +702,7 @@ class TemplatePlanCase(unittest.TestCase):
         self.assertIn("absent from environment", caught.exception.findings[0]["issue"].lower())
 
     def test_environment_prefixed_copy_gets_context_hint(self):
-        dockerfile = (
-            "FROM python:3.12-slim\n"
-            "COPY environment/data/ /app/data/\n"
-            "USER agent\n"
-        )
+        dockerfile = CANONICAL_HEADER + "COPY environment/data/ /app/data/\n" + CANONICAL_TAIL
         task = make_task(self.root, dockerfile=dockerfile)
         with self.assertRaises(_TaskFailure) as caught:
             self.inspect(task)
@@ -588,11 +710,7 @@ class TemplatePlanCase(unittest.TestCase):
         self.assertIn("calibration-copy-context", ids)
 
     def test_copy_from_tests_outside_environment_is_rejected(self):
-        dockerfile = (
-            "FROM python:3.12-slim\n"
-            "COPY tests/data/ /app/data/\n"
-            "USER agent\n"
-        )
+        dockerfile = CANONICAL_HEADER + "COPY tests/data/ /app/data/\n" + CANONICAL_TAIL
         task = make_task(self.root, dockerfile=dockerfile)
         with self.assertRaises(_TaskFailure) as caught:
             self.inspect(task)
@@ -605,15 +723,11 @@ class TemplatePlanCase(unittest.TestCase):
             staging = Path(tmp)
             _materialize(plan, task, staging)
             files = sorted(path.relative_to(staging).as_posix() for path in staging.rglob("*") if path.is_file())
-            self.assertEqual(files, ["step-0004/app/data/input.csv"])
+            self.assertEqual(files, ["step-0006/app/data/input.csv"])
             self.assertFalse(any("tests/" in name for name in files))
 
     def test_file_to_directory_copy_keeps_basename(self):
-        dockerfile = """\
-FROM python:3.12-slim
-COPY data/input.csv /app/renamed/
-USER agent
-"""
+        dockerfile = CANONICAL_HEADER + "COPY data/input.csv /app/renamed/\n" + CANONICAL_TAIL
         task = make_task(self.root, dockerfile=dockerfile)
         _, plan = self.inspect(task)
         copy = [step for step in plan["steps"] if step["kind"] == "copy"][0]
@@ -621,26 +735,20 @@ USER agent
         self.assertEqual(copy["items"][0]["dest"], "/app/renamed/input.csv")
 
     def test_add_instruction_is_rejected_explicitly(self):
-        dockerfile = (
-            "FROM python:3.12-slim\n"
-            "ADD data/input.csv /app/input.csv\n"
-            "USER agent\n"
-        )
+        dockerfile = CANONICAL_HEADER + "ADD data/input.csv /app/input.csv\n" + CANONICAL_TAIL
         task = make_task(self.root, dockerfile=dockerfile)
         with self.assertRaises(_TaskFailure) as caught:
             self.inspect(task)
         self.assertIn("ADD is not supported", caught.exception.findings[0]["issue"])
 
     def test_env_is_expanded_in_directive_order_without_final_value_leak(self):
-        dockerfile = """\
-FROM python:3.12-slim
-ENV STAGE=first
-RUN echo "$STAGE" > /tmp/first
-ENV STAGE=second
-RUN echo "$STAGE" > /tmp/second
-COPY data/ /app/data/
-USER agent
-"""
+        dockerfile = (
+            CANONICAL_HEADER
+            + 'ENV STAGE=first\nRUN echo "$STAGE" > /tmp/first\n'
+            + 'ENV STAGE=second\nRUN echo "$STAGE" > /tmp/second\n'
+            + "COPY data/ /app/data/\n"
+            + CANONICAL_TAIL
+        )
         task = make_task(self.root, dockerfile=dockerfile)
         _, plan = self.inspect(task)
         runs = [step["cmd"] for step in plan["steps"] if step["kind"] == "run"]
@@ -650,8 +758,9 @@ USER agent
 
     def test_multi_stage_dockerfile_is_rejected(self):
         dockerfile = (
-            "FROM python:3.12-slim AS build\n"
-            "FROM python:3.12-slim\nUSER agent\n"
+            "FROM ubuntu:22.04 AS build\n"
+            + CANONICAL_HEADER
+            + CANONICAL_TAIL
         )
         task = make_task(self.root, dockerfile=dockerfile)
         with self.assertRaises(_TaskFailure) as caught:
@@ -659,7 +768,11 @@ USER agent
         self.assertIn("Multi-stage", caught.exception.findings[0]["issue"])
 
     def test_root_user_is_rejected(self):
-        dockerfile = "FROM python:3.12-slim\nUSER root\n"
+        dockerfile = (
+            CANONICAL_HEADER
+            + "RUN mkdir -p /app && chown -R agent:agent /app /home/agent\n"
+            + "USER root\n"
+        )
         task = make_task(self.root, dockerfile=dockerfile)
         with self.assertRaises(_TaskFailure) as caught:
             self.inspect(task)
@@ -690,6 +803,39 @@ USER agent
         self.assertIn("X-E2B-Pool", command[2])
         self.assertEqual(command.count("--allow-agent-host"), 2)
         self.assertNotIn("--ve", command)
+
+    def test_compound_run_account_commands_are_idempotent(self):
+        compound = _rewrite_run(
+            "pip install --no-cache-dir numpy==1.26.4 && useradd --create-home --shell /bin/bash agent"
+        )
+        self.assertEqual(
+            compound,
+            "python3 -m pip install --break-system-packages --no-cache-dir numpy==1.26.4 "
+            "&& (id -u agent >/dev/null 2>&1 || useradd --create-home --shell /bin/bash agent)",
+        )
+        chained = _rewrite_run(
+            'groupadd -r agent && useradd -r -g agent -m agent && chown -R agent:agent /app && echo "useradd agent"'
+        )
+        self.assertEqual(
+            chained,
+            '(getent group agent >/dev/null 2>&1 || groupadd -r agent) '
+            '&& (id -u agent >/dev/null 2>&1 || useradd -r -g agent -m agent) '
+            '&& chown -R agent:agent /app && echo "useradd agent"',
+        )
+        already = _rewrite_run("id -u agent >/dev/null 2>&1 || useradd --create-home agent")
+        self.assertEqual(already, "id -u agent >/dev/null 2>&1 || useradd --create-home agent")
+
+    def test_build_error_detail_surfaces_stderr_and_redacts_secrets(self):
+        lines = [
+            "[info] [builder 4/12] [stderr]: ANTHROPIC_API_KEY=sk-ant-1234567890abcdef",
+            "[info] [builder 4/12] [stderr]: useradd: user 'agent' already exists",
+            "[error] Build failed: failed to run command: exit status 9",
+        ]
+        detail = _build_error_detail(lines, RuntimeError("exit status 9"))
+        self.assertIn("useradd: user 'agent' already exists", detail)
+        self.assertIn("exit status 9", detail)
+        self.assertNotIn("sk-ant-1234567890abcdef", detail)
+        self.assertIn("calibration/template.log", detail)
 
 
 if __name__ == "__main__":

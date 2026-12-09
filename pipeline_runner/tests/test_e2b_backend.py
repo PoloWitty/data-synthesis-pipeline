@@ -1,23 +1,22 @@
 import asyncio
 import hashlib
-import io
 import json
+import os
 import re
 import shutil
 import tempfile
 import types
 import unittest
-import weakref
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from pipeline_runner.backends.e2b import E2BBackend, HarborE2BEnvironment
+from pipeline_runner.backends.e2b import E2BBackend, HarborE2BEnvironment, VerifierModel
 from pipeline_runner.backends.egress import RELAY_URL, ModelEndpoint
 from pipeline_runner.backends.paper_nfs import (
     NFS_SERVER, PAPER_MOUNT_DIR, PaperNFS, write_paper_reference,
 )
-from pipeline_runner.packaging.artifacts import ArtifactError, pack, unpack
+from pipeline_runner.packaging.artifacts import ArtifactError, pack, packed_archive, unpack
 from pipeline_runner.runtime.failures import InfrastructureFailure, diagnostics
 from pipeline_runner.runtime.sandbox import (
     BUILD_SANDBOX, HACK_CHECK_SANDBOX, SandboxSlot,
@@ -182,30 +181,23 @@ class BackendTest(unittest.IsolatedAsyncioTestCase):
         return backend, sandbox, create, patch.dict("sys.modules", modules)
 
     async def test_input_tar_is_released_after_upload_before_remote_extraction(self):
-        class TrackableTar(bytearray):
-            pass
-
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             fixture = write_fixture(root, "request")
             response = pack(fixture)
             backend, sandbox, _, modules = self.mock_session(response)
-            tar_ref = None
+            tar_view = None
             events = []
 
-            def tracked_pack(request, *, paper):
-                nonlocal tar_ref
-                with io.BytesIO() as buffer:
-                    with patch("pipeline_runner.packaging.artifacts.io.BytesIO", return_value=buffer):
-                        archive = pack(request, paper=paper)
-                    self.assertTrue(buffer.closed, "the packer still holds the tar backing buffer")
-                payload = TrackableTar(archive)
-                tar_ref = weakref.ref(payload)
-                return payload
+            @contextmanager
+            def tracked_archive(request, **options):
+                nonlocal tar_view
+                with packed_archive(request, **options) as payload:
+                    tar_view = payload
+                    yield payload
 
             async def upload(path, data, *, user):
                 self.assertTrue(path.endswith("/.x5-transfer/request.tar"))
-                self.assertIs(data, tar_ref())
                 self.assertEqual(data, response)
                 events.append("upload")
 
@@ -213,17 +205,18 @@ class BackendTest(unittest.IsolatedAsyncioTestCase):
 
             async def command(cmd, **kwargs):
                 if cmd.startswith("tar --no-same-owner"):
-                    self.assertTrue(tar_ref() is None, "tar retained during extraction")
+                    with self.assertRaises(ValueError):
+                        len(tar_view)
                     events.append("extract")
                 elif cmd == "claude --print":
-                    self.assertTrue(tar_ref() is None, "tar retained during the agent turn")
+                    with self.assertRaises(ValueError):
+                        len(tar_view)
                     events.append("agent")
                 return await run(cmd, **kwargs)
 
-            # A mock that records write arguments would itself keep the tar alive.
             sandbox.commands.run.side_effect = command
             execution = {}
-            with modules, patch("pipeline_runner.backends.e2b.pack", new=tracked_pack):
+            with modules, patch("pipeline_runner.backends.e2b.packed_archive", new=tracked_archive):
                 async with backend.session("task-construction", root) as stage:
                     sandbox.files.write = upload
                     await stage.run(fixture, root / "response", "fixture prompt", execution=execution)
@@ -273,6 +266,9 @@ class BackendTest(unittest.IsolatedAsyncioTestCase):
                 async with backend.session("reward-hack-audit", root) as stage:
                     self.assertIsNone(stage.agent.config["disallowed_tools"])
                     await stage.run(fixture, root / "audit", "read-only")
+            with patch.dict("sys.modules", modules):
+                async with backend.session("verifier-authoring", root) as stage:
+                    self.assertEqual(stage.agent.config["disallowed_tools"], "Workflow,Agent")
             locks = [call for call in sandbox.commands.run.call_args_list if "chown -R" in call.args[0]]
             self.assertEqual(len(locks), 1)
             self.assertEqual(locks[0].kwargs["user"], "root")
@@ -775,6 +771,14 @@ class BackendTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(reset["sandbox"], "test-vm")
             self.assertNotIn("private", repr(issues))
 
+    async def test_sandbox_metadata_carries_batch_and_run_for_cleanup(self):
+        backend, sandbox, create, modules = self.mock_session(batch="batch-1", run_id="run-1")
+        with tempfile.TemporaryDirectory() as td, modules:
+            async with backend.authoring_session(Path(td)):
+                self.assertEqual(create.await_args.kwargs["metadata"], {
+                    "x5.role": BUILD_SANDBOX, "x5.batch": "batch-1", "x5.run": "run-1",
+                })
+
     async def test_sandbox_metadata_names_build_and_hack_check_without_renaming_stages(self):
         backend, sandbox, create, modules = self.mock_session()
         with tempfile.TemporaryDirectory() as td, modules:
@@ -805,6 +809,38 @@ class BackendTest(unittest.IsolatedAsyncioTestCase):
                 [f"meta skuid 0 tcp sport {FAKE_ENVD_PORT} tcp flags & (syn | ack) != syn accept"],
             )
 
+    async def test_stage_timeout_reaches_sandbox_lifetime_with_lease_margin(self):
+        backend, _, create, modules = self.mock_session()
+        backend.timeout = 9000
+        with tempfile.TemporaryDirectory() as td, modules:
+            async with backend.authoring_session(Path(td)) as authoring:
+                self.assertEqual(authoring.stage("task-construction").timeout, 9000)
+        self.assertEqual(create.await_args.kwargs["timeout"], 9120)
+
+    async def test_default_construction_pricing_is_written_before_the_agent_starts(self):
+        backend, sandbox, _, modules = self.mock_session()
+        backend.model = "deepseek-v4.1-flash-1017"
+        backend.sage_model = "deepseek-v4.1-flash-1017"
+        with (
+            tempfile.TemporaryDirectory() as td,
+            modules,
+            patch.dict(os.environ, {"X5_MODEL_PRICES": ""}),
+            patch("pipeline_runner.backends.model_pricing.is_peak", return_value=False),
+        ):
+            async with backend.authoring_session(Path(td)):
+                pass
+        writes = [
+            call for call in sandbox.files.write.await_args_list
+            if call.args[0] == "/etc/claude-code/managed-settings.json"
+        ]
+        self.assertEqual(len(writes), 1)
+        document = json.loads(writes[0].args[1])
+        self.assertEqual(document["modelPricing"]["overrides"], {
+            "deepseek-v4.1-flash-1017": {
+                "input": 0.15, "output": 0.60, "cacheRead": 0.003, "cacheWrite": 0.0,
+            },
+        })
+
     async def test_egress_failure_never_yields_or_retries_open_sandbox(self):
         backend, sandbox, create, modules = self.mock_session()
         run = sandbox.commands.run.side_effect
@@ -823,6 +859,40 @@ class BackendTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(error.exception.retryable)
         create.assert_awaited_once()
         sandbox.kill.assert_awaited_once()
+
+    async def test_stage_models_use_only_their_gateways_and_credentials(self):
+        verifier = VerifierModel("vendor/test-verifier-model", ModelEndpoint.parse("https://verifier.example.test"),
+                                 "fixture-verifier-token")
+        backend, _, create, modules = self.mock_session(sage_model="test-audit-model", verifier=verifier)
+        self.resolve_addresses.side_effect = [["10.20.30.40"], ["10.20.30.41"], ["10.20.30.41"], ["10.20.30.40"]]
+        with tempfile.TemporaryDirectory() as td, modules, patch.dict("os.environ", {
+            "ANTHROPIC_AUTH_TOKEN": "fixture-primary-token",
+            "ANTHROPIC_API_KEY": "fixture-primary-key",
+        }, clear=True):
+            private = Path(td)
+            async with backend.authoring_session(private) as authoring:
+                qualify = authoring.stage("data-qualification").agent.config
+                build = authoring.stage("task-construction").agent.config
+            async with backend.blind_solve_session(private) as stage:
+                blind = stage.agent.config
+            async with backend.verification_session(private) as verification:
+                reconcile = verification.stage("spec-reconcile").agent.config
+                verify = verification.stage("verifier-authoring").agent.config
+            async with backend.session("reward-hack-audit", private) as stage:
+                audit = stage.agent.config
+        self.assertEqual([c["model_name"] for c in (qualify, build, blind, reconcile, verify, audit)],
+                         ["test-audit-model", "test-model", "vendor/test-verifier-model", "vendor/test-verifier-model", "vendor/test-verifier-model", "test-audit-model"])
+        self.assertEqual([call.kwargs["network"]["allow_out"] for call in create.await_args_list],
+                         [["10.20.30.40"], ["10.20.30.41"], ["10.20.30.41"], ["10.20.30.40"]])
+        for stage in (qualify, build, audit):
+            self.assertEqual(stage["extra_env"]["ANTHROPIC_AUTH_TOKEN"], "fixture-primary-token")
+        for stage in (blind, reconcile, verify):
+            self.assertEqual(stage["extra_env"]["ANTHROPIC_AUTH_TOKEN"], "fixture-verifier-token")
+            self.assertEqual(stage["extra_env"]["ANTHROPIC_API_KEY"], "")
+            self.assertEqual(stage["extra_env"]["CLAUDE_CODE_SUBAGENT_MODEL"], verifier.model)
+            self.assertTrue(stage["skip_model_parsing"])
+            self.assertEqual(stage["disallowed_tools"], "Workflow,Agent")
+        self.assertIsNone(audit["disallowed_tools"])
 
     async def test_model_relay_startup_retries_without_running_an_agent(self):
         backend, sandbox, create, modules = self.mock_session()
@@ -991,33 +1061,91 @@ class BackendTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call.args[0] for call in wait.await_args_list], [30, 1, 30])
         self.assertTrue(env.unhealthy)
 
-    async def test_verification_session_is_a_one_shot_build_vm_with_read_only_inputs(self):
+    async def test_blind_solve_session_is_isolated_with_no_paper_nfs_or_traces(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fixture = write_fixture(root, "fixture")
+            backend, sandbox, create, modules = self.mock_session(pack(fixture), paper_nfs=True)
+            with modules:
+                async with backend.blind_solve_session(root) as stage:
+                    self.assertEqual(stage.role, "blind-solve")
+                    self.assertEqual(stage.history, [])
+                    self.assertIsNone(stage.scratch)
+                    self.assertIsNotNone(stage.trace_store)
+                    self.assertEqual(stage.trace_store.directory, root / "blind-solve-traces")
+                    self.assertEqual(stage.restore_stores, [])
+                    self.assertFalse(stage.shared)
+                    self.assertTrue(stage.read_only_inputs)
+                    self.assertFalse(stage.environment.paper_nfs_allowed)
+                    await stage.run(fixture, root / "response", "blind solve prompt")
+            self.assertEqual(create.await_count, 1)
+            self.assertEqual(create.await_args.kwargs["metadata"], {"x5.role": BUILD_SANDBOX})
+            self.assertNotIn(NFS_SERVER, create.await_args.kwargs["network"]["allow_out"])
+            locks = [
+                call.args[0] for call in sandbox.commands.run.call_args_list
+                if "chown -R root:root inbox .claude" in call.args[0]
+            ]
+            self.assertEqual(len(locks), 1)
+            self.assertIn("test ! -L .claude", locks[0])
+            self.assertIn("mkdir -p -- inbox .claude", locks[0])
+            sandbox.kill.assert_awaited_once()
+
+    async def test_verification_session_reuses_one_vm_across_reconcile_and_verifier_with_clean_turns(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             fixture = write_fixture(root, "fixture")
             backend, sandbox, create, modules = self.mock_session(pack(fixture))
+            base_run = sandbox.commands.run.side_effect
+            root_locked = False
+            root_created = set()
+
+            async def strict_run(command, **kw):
+                nonlocal root_locked
+                if "chown root:root /tmp/x5-stage." in command:
+                    root_locked = True
+                if kw.get("user") == "root":
+                    match = re.search(r"install -d .* -- (/tmp/x5-stage\.[^/\s]+/turn-[0-9a-f]+)", command)
+                    if match:
+                        root_created.add(match.group(1))
+                elif root_locked:
+                    match = re.search(r"mkdir -p (/tmp/x5-stage\.[^/\s]+/turn-[0-9a-f]+)/", command)
+                    if match and match.group(1) not in root_created:
+                        return command_result(exit_code=1, stderr="mkdir: cannot create directory: Permission denied")
+                return await base_run(command, **kw)
+
+            sandbox.commands.run.side_effect = strict_run
             with modules:
-                async with backend.verification_session(root) as stage:
-                    self.assertEqual(stage.role, "verifier-authoring")
-                    self.assertEqual(stage.history, [])
-                    self.assertIsNone(stage.scratch)
-                    self.assertIsNotNone(stage.trace_store)
-                    self.assertEqual(stage.trace_store.directory, root / "verifier-traces")
+                async with backend.verification_session(root) as verification:
+                    reconcile = verification.stage("spec-reconcile")
+                    self.assertEqual(reconcile.role, "spec-reconcile")
+                    self.assertEqual(reconcile.history, [])
+                    self.assertIsNone(reconcile.scratch)
+                    self.assertEqual(reconcile.trace_store.directory, root / "verifier-traces")
                     self.assertEqual(
-                        [store.directory.name for store in stage.restore_stores],
+                        [store.directory.name for store in reconcile.restore_stores],
                         ["authoring-traces", "verifier-traces"],
                     )
-                    self.assertFalse(stage.shared)
-                    self.assertTrue(stage.read_only_inputs)
-                    self.assertIs(stage.environment.sandbox, sandbox)
-                    await stage.run(fixture, root / "response", "verify prompt")
+                    self.assertFalse(reconcile.shared)
+                    self.assertTrue(reconcile.read_only_inputs)
+                    self.assertIs(reconcile.environment.sandbox, sandbox)
+                    await reconcile.run(fixture, root / "response-v2", "reconcile prompt")
+
+                    verify = verification.stage("verifier-authoring")
+                    self.assertEqual(verify.role, "verifier-authoring")
+                    self.assertEqual(
+                        [store.directory.name for store in verify.restore_stores],
+                        ["verifier-traces"],
+                    )
+                    self.assertFalse(verify.shared)
+                    self.assertTrue(verify.read_only_inputs)
+                    await verify.run(fixture, root / "response-v3", "verify prompt")
             self.assertEqual(create.await_count, 1)
             self.assertEqual(create.await_args.kwargs["metadata"], {"x5.role": BUILD_SANDBOX})
             self.assertNotIn(NFS_SERVER, create.await_args.kwargs["network"]["allow_out"])
             self.assertEqual(
                 [call for call in sandbox.commands.run.call_args_list
                  if "chown -R root:root inbox .claude" in call.args[0]].__len__(),
-                1,
+                2,
             )
             sandbox.kill.assert_awaited_once()
 
@@ -1049,7 +1177,8 @@ class BackendTest(unittest.IsolatedAsyncioTestCase):
 
             sandbox.files.write = AsyncMock(side_effect=write)
             with modules:
-                async with backend.verification_session(root) as stage:
+                async with backend.verification_session(root) as verification:
+                    stage = verification.stage("spec-reconcile")
                     await stage.run(
                         request, root / "response", "verify prompt", paper=paper,
                     )
@@ -1097,7 +1226,8 @@ class BackendTest(unittest.IsolatedAsyncioTestCase):
                 pack(response_fixture), paper_nfs=True,
             )
             with modules:
-                async with backend.verification_session(root) as stage:
+                async with backend.verification_session(root) as verification:
+                    stage = verification.stage("spec-reconcile")
                     await stage.run(request, root / "response", "prompt")
             mounts = [
                 call for call in sandbox.commands.run.call_args_list
@@ -1106,13 +1236,18 @@ class BackendTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(mounts), 1)
             self.assertIn(reference.source, mounts[0].args[0])
             commands = sandbox.commands.run.call_args_list
-            link_i = next(i for i, call in enumerate(commands)
-                          if "ln -sT -- /opt/x5-paper inbox/paper" in call.args[0])
             lock_i = next(i for i, call in enumerate(commands)
                           if "chown -R root:root inbox .claude" in call.args[0])
-            self.assertIn("mkdir -p -- inbox", commands[link_i].args[0])
-            self.assertEqual(commands[link_i].kwargs["user"], stage.environment.default_user)
-            self.assertLess(link_i, lock_i)
+            bind_i = next(i for i, call in enumerate(commands)
+                          if "mount --bind /opt/x5-paper" in call.args[0] and "inbox/paper" in call.args[0])
+            unbind_i = next(i for i, call in enumerate(commands)
+                            if i > bind_i and "umount" in call.args[0] and "inbox/paper" in call.args[0])
+            self.assertIn("mkdir -p -- inbox", commands[lock_i].args[0])
+            self.assertIn("chmod -R a+rX,a-w inbox .claude", commands[lock_i].args[0])
+            self.assertLess(lock_i, bind_i)
+            self.assertEqual(commands[bind_i].kwargs["user"], "root")
+            self.assertIn("remount,ro,bind,nosuid,nodev,noexec", commands[bind_i].args[0])
+            self.assertLess(bind_i, unbind_i)
 
     async def test_nfs_paper_digest_is_rechecked_before_the_agent_starts(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1131,7 +1266,8 @@ class BackendTest(unittest.IsolatedAsyncioTestCase):
             backend, sandbox, _, modules = self.mock_session(b"response", paper_nfs=True)
             sandbox.paper_digest = "c" * 64
             with modules:
-                async with backend.verification_session(root) as stage:
+                async with backend.verification_session(root) as verification:
+                    stage = verification.stage("spec-reconcile")
                     with self.assertRaisesRegex(ArtifactError, "do not match"):
                         await stage.run(request, root / "response", "prompt", paper=paper)
                     # The mismatch must not reach the agent.
@@ -1164,6 +1300,20 @@ class BackendTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(f"meta skuid 0 ip daddr {NFS_SERVER} meta l4proto tcp accept", rules)
                 self.assertNotIn(f"meta skuid $relay_uid ip daddr {NFS_SERVER}", rules)
 
+    async def test_handoff_enables_nfs_for_build_but_never_for_audit(self):
+        backend, _, create, modules = self.mock_session()
+        backend.handoff = object()
+        with tempfile.TemporaryDirectory() as td, modules:
+            root = Path(td)
+            async with backend.verification_session(root) as verification:
+                stage = verification.stage("spec-reconcile")
+                self.assertIs(stage.environment.handoff, backend.handoff)
+                self.assertFalse(stage.environment.paper_nfs_allowed)
+                self.assertIn(NFS_SERVER, create.await_args.kwargs["network"]["allow_out"])
+            async with backend.session("reward-hack-audit", root) as stage:
+                self.assertIsNone(stage.environment.handoff)
+                self.assertNotIn(NFS_SERVER, create.await_args.kwargs["network"]["allow_out"])
+
 
 class StreamRecoveryTest(unittest.IsolatedAsyncioTestCase):
     """Dropped envd streams reattach to the same sandbox and process."""
@@ -1171,12 +1321,13 @@ class StreamRecoveryTest(unittest.IsolatedAsyncioTestCase):
     def make_exception(self):
         return type("SandboxUnreachableException", (Exception,), {})
 
-    def make_env(self, sandbox):
+    def make_env(self, sandbox, pool="production"):
         return HarborE2BEnvironment(
             sandbox, "agent", 600,
             lambda stdout=None, stderr=None, return_code=0: types.SimpleNamespace(
                 stdout=stdout, stderr=stderr, return_code=return_code,
             ),
+            pool=pool,
         )
 
     async def test_dropped_stream_reattaches_to_same_pid(self):
@@ -1227,6 +1378,33 @@ class StreamRecoveryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pids, [4242])
         self.assertEqual(connected, [(4242, True)])
         self.assertIs(env.sandbox, replacement)
+        self.assertEqual(
+            e2b.AsyncSandbox.get_info.await_args.kwargs["api_headers"],
+            {"X-E2B-Pool": "production"},
+        )
+        self.assertEqual(
+            e2b.AsyncSandbox.connect.await_args.kwargs["api_headers"],
+            {"X-E2B-Pool": "production"},
+        )
+
+    async def test_agent_command_is_background_without_a_stream_callback(self):
+        class Handle:
+            pid = 11
+            async def wait(self):
+                return types.SimpleNamespace(exit_code=0, stdout="ok", stderr="")
+
+        class Commands:
+            async def run(self, command, **kwargs):
+                self.background = kwargs.get("background")
+                return Handle()
+
+        sandbox = types.SimpleNamespace(sandbox_id="vm-3", commands=Commands())
+        env = self.make_env(sandbox)
+        result = await env.exec(
+            "claude --output-format=stream-json --print", env={}, timeout_sec=60,
+        )
+        self.assertEqual(result.return_code, 0)
+        self.assertIs(sandbox.commands.background, True)
 
     async def test_missing_sandbox_reports_sandbox_gone(self):
         dropped = self.make_exception()
@@ -1257,6 +1435,28 @@ class StreamRecoveryTest(unittest.IsolatedAsyncioTestCase):
                     await env.exec("claude --output-format=stream-json --print", env={}, timeout_sec=60)
         self.assertEqual(caught.exception.cause_type, "SandboxGone")
         self.assertTrue(caught.exception.retryable)
+
+
+class ChunkedUploadTest(unittest.IsolatedAsyncioTestCase):
+    async def test_large_byte_upload_is_split_and_joined(self):
+        sandbox = FakeSandbox(response=b"")
+        env = HarborE2BEnvironment(
+            sandbox, "agent", 60,
+            lambda **fields: types.SimpleNamespace(**fields),
+        )
+        with patch("pipeline_runner.backends.e2b.FILE_UPLOAD_CHUNK", 8):
+            await env.write_file("/tmp/request.tar", b"x" * 20)
+
+        paths = [call.args[0] for call in sandbox.files.write.await_args_list]
+        self.assertEqual(paths, [
+            "/tmp/request.tar.x5-part-0000",
+            "/tmp/request.tar.x5-part-0001",
+            "/tmp/request.tar.x5-part-0002",
+        ])
+        commands = [call.args[0] for call in sandbox.commands.run.await_args_list]
+        cat = next(command for command in commands if "cat " in command)
+        self.assertIn("x5-part-0002", cat)
+        self.assertIn("> /tmp/request.tar", cat)
 
 
 class ArchiveReadRetryTest(unittest.IsolatedAsyncioTestCase):

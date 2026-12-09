@@ -4,7 +4,8 @@ import asyncio
 import io
 import signal
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import redirect_stdout
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -12,16 +13,10 @@ from pipeline_runner.__main__ import checkpoint_clean, run_until_interrupted, sc
 
 
 class ScratchCleanCLITest(unittest.TestCase):
-    def setUp(self):
-        self.enterContext(patch(
-            "pipeline_runner.backends.scratch_nfs._CONFIGURED_SERVER", "192.0.2.10",
-        ))
-        self.enterContext(patch(
-            "pipeline_runner.backends.scratch_nfs._CONFIGURED_EXPORT", "/exports/x5",
-        ))
-
     def test_checkpoint_clean_uses_the_checkpoint_entry_point(self):
-        with patch.dict("os.environ", {"E2B_API_KEY": "test"}):
+        with patch.dict("os.environ", {"E2B_API_KEY": "test"}), patch(
+            "pipeline_runner.__main__.require_nfs_config",
+        ):
             with patch("pipeline_runner.__main__.ScratchNFS") as store, redirect_stdout(io.StringIO()):
                 store.return_value.clean = AsyncMock(return_value=[])
                 self.assertEqual(
@@ -32,25 +27,28 @@ class ScratchCleanCLITest(unittest.TestCase):
 
     def test_cleanup_is_preview_unless_apply_is_explicit(self):
         for flags, apply in (([], False), (["--apply"], True)):
-            with self.subTest(apply=apply), patch.dict("os.environ", {"E2B_API_KEY": "test"}):
+            with self.subTest(apply=apply), patch.dict("os.environ", {"E2B_API_KEY": "test"}), patch(
+                "pipeline_runner.__main__.require_nfs_config",
+            ):
                 with patch("pipeline_runner.__main__.ScratchNFS") as store, redirect_stdout(io.StringIO()):
                     store.return_value.clean = AsyncMock(return_value=[])
                     self.assertEqual(scratch_clean(["--batch", "old-batch", "--template", "fixture", *flags]), 0)
                     store.assert_called_once_with("fixture", "pilot", "old-batch")
                     store.return_value.clean.assert_awaited_once_with(apply=apply)
 
-    def test_checkpoint_clean_requires_an_export_before_opening_a_sandbox(self):
-        stderr = io.StringIO()
-        with (
-            patch.dict("os.environ", {"E2B_API_KEY": "test"}),
-            patch("pipeline_runner.backends.scratch_nfs._CONFIGURED_EXPORT", None),
-            patch("pipeline_runner.__main__.ScratchNFS") as store,
-            redirect_stderr(stderr),
-            self.assertRaises(SystemExit),
-        ):
-            checkpoint_clean(["--batch", "old-batch", "--template", "fixture"])
-        self.assertIn("X5_NFS_EXPORT", stderr.getvalue())
-        store.assert_not_called()
+    def test_mounted_cleanup_uses_no_storage_sandbox(self):
+        root = Path("/mnt/x5-nfs")
+        with (patch.dict("os.environ", {}, clear=True),
+              patch("pipeline_runner.__main__.mounted_root", return_value=root) as mount,
+              patch("pipeline_runner.__main__.MountedScratchNFS") as store,
+              patch("pipeline_runner.__main__.ScratchNFS") as remote,
+              redirect_stdout(io.StringIO())):
+            store.return_value.clean = AsyncMock(return_value=[])
+            self.assertEqual(checkpoint_clean(["--batch", "old-batch", "--handoff-nfs-root", str(root)]), 0)
+        mount.assert_called_once_with(root)
+        store.assert_called_once_with(root, "old-batch")
+        store.return_value.clean.assert_awaited_once_with(apply=False)
+        remote.assert_not_called()
 
 
 class GracefulStopTest(unittest.IsolatedAsyncioTestCase):
