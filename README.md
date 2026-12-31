@@ -4,8 +4,6 @@
 
 The pipeline converts approved scientific papers (full text, tables, datasets, and optional author code) into verified, difficulty-calibrated Harbor task packages across nine capabilities (`x5-1`–`x5-9`). Every package must pass deterministic clean-room regression, an isolated reward-hack audit, and multi-trial blind difficulty calibration before delivery.
 
-![Pipeline overview](pipeline_runner/docs/pipeline-overview.png)
-
 - [Runner setup, templates, and operations](pipeline_runner/README.md)
 - [Paper staging on E2B NFS](pipeline_runner/PAPER_NFS.md)
 - [Observability (Alloy / Loki / Grafana)](pipeline_runner/observability/README.md)
