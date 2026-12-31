@@ -1,0 +1,7 @@
+harbor==0.26.0
+# Shared SDK for typedgraph2env runtime and Harbor's E2B environment.
+e2b==2.64.0
+# Required by Harbor's E2B environment when parsing task Dockerfiles.
+dockerfile-parse>=2.0.1
+pyyaml>=6.0
+# Note: `uvicorn` is installed alongside `harbor` and used by `typedgraph2env observe`.

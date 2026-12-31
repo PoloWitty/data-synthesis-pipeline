@@ -9,6 +9,16 @@ The pipeline converts approved scientific papers (full text, tables, datasets, a
 - [Runner setup, templates, and operations](pipeline_runner/README.md)
 - [Paper staging on E2B NFS](pipeline_runner/PAPER_NFS.md)
 - [Observability (Alloy / Loki / Grafana)](pipeline_runner/observability/README.md)
+- [`typedgraph2env`: graph-first Harbor 1.4 synthesis pipeline (with bundled skills)](typedgraph2env/README.md)
+
+## Included Pipelines
+
+This repository hosts two standalone RL task synthesis pipelines targeting Harbor 0.26.0 on E2B:
+
+| Pipeline | Scope | Skills |
+| :--- | :--- | :--- |
+| [`pipeline_runner/`](pipeline_runner/README.md) | Capability-scoped paper-to-Harbor pipeline (`x5-1`–`x5-9`) with V1/V2/V3 verifier split and 5-trial difficulty calibration | Supplied externally via `--skills-dir` / `X5_PIPELINE_SKILLS_DIR` |
+| [`typedgraph2env/`](typedgraph2env/README.md) | Graph-first lock-key hypergraph pipeline for raw SE Q&A and paper bundles with pre-build `G1`–`G2`/`B1`–`B4` checks, `(S+K, D_min, T)` coverage sampling, and 3-tier `hackCheck` | Bundled in [`typedgraph2env/skills/`](typedgraph2env/skills/) |
 
 ## Architecture
 

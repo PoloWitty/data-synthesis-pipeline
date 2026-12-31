@@ -1,0 +1,753 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>typedgraph2env · 合成管线运行总览</title>
+  <style>
+    :root {
+      --bg: #f5f7fb;
+      --surface: #ffffff;
+      --surface-alt: #f8fafc;
+      --surface-elevated: #eef2f7;
+      --border: #dfe5ef;
+      --border-strong: #c8d2e2;
+      --text: #111827;
+      --text-muted: #5b6577;
+      --text-subtle: #7d8799;
+      --accent: #2563eb;
+      --accent-soft: rgba(37, 99, 235, 0.1);
+      --ok: #0f9d58;
+      --ok-soft: rgba(15, 157, 88, 0.12);
+      --warn: #d97706;
+      --warn-soft: rgba(217, 119, 6, 0.13);
+      --err: #dc2626;
+      --err-soft: rgba(220, 38, 38, 0.12);
+      --run: #0284c7;
+      --run-soft: rgba(2, 132, 199, 0.12);
+      --idle: #64748b;
+      --idle-soft: rgba(100, 116, 139, 0.12);
+      --shadow: 0 1px 2px rgba(15, 23, 42, 0.05), 0 4px 12px rgba(15, 23, 42, 0.04);
+      --radius: 12px;
+      --radius-sm: 8px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Roboto, Helvetica, Arial, sans-serif;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b101b;
+        --surface: #121927;
+        --surface-alt: #161f30;
+        --surface-elevated: #1c273b;
+        --border: #253249;
+        --border-strong: #354664;
+        --text: #e6edf7;
+        --text-muted: #9aa7bd;
+        --text-subtle: #6e7d97;
+        --accent: #60a5fa;
+        --accent-soft: rgba(96, 165, 250, 0.14);
+        --ok: #34d399;
+        --ok-soft: rgba(52, 211, 153, 0.14);
+        --warn: #fbbf24;
+        --warn-soft: rgba(251, 191, 36, 0.15);
+        --err: #f87171;
+        --err-soft: rgba(248, 113, 113, 0.15);
+        --run: #38bdf8;
+        --run-soft: rgba(56, 189, 248, 0.15);
+        --idle: #94a3b8;
+        --idle-soft: rgba(148, 163, 184, 0.14);
+        --shadow: 0 1px 3px rgba(0, 0, 0, 0.35), 0 8px 20px rgba(0, 0, 0, 0.25);
+      }
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .page {
+      max-width: 1320px;
+      margin: 0 auto;
+      padding: 24px 20px 48px;
+    }
+
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 20px;
+    }
+
+    .eyebrow {
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--accent);
+      margin: 0 0 4px;
+    }
+
+    .title {
+      font-size: 24px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      margin: 0;
+    }
+
+    .live-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-muted);
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 600;
+      box-shadow: var(--shadow);
+    }
+
+    .live-pill::before {
+      content: "";
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--idle);
+      flex-shrink: 0;
+    }
+
+    .live-pill[data-state="ok"] {
+      color: var(--ok);
+      border-color: var(--ok-soft);
+      background: var(--surface);
+    }
+
+    .live-pill[data-state="ok"]::before {
+      background: var(--ok);
+      box-shadow: 0 0 0 3px var(--ok-soft);
+    }
+
+    .live-pill[data-state="error"] {
+      color: var(--err);
+      border-color: var(--err-soft);
+      background: var(--err-soft);
+    }
+
+    .live-pill[data-state="error"]::before {
+      background: var(--err);
+    }
+
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+
+    .stat-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+      box-shadow: var(--shadow);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .stat-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-muted);
+    }
+
+    .stat-value {
+      font-family: var(--mono);
+      font-size: 28px;
+      font-weight: 700;
+      line-height: 1.1;
+      color: var(--text);
+    }
+
+    .stat-card.tone-run .stat-value { color: var(--run); }
+    .stat-card.tone-watch .stat-value { color: var(--warn); }
+    .stat-card.tone-pass .stat-value { color: var(--ok); }
+    .stat-card.tone-fail .stat-value { color: var(--err); }
+
+    .status-bar {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 10px 14px;
+      margin-bottom: 16px;
+      box-shadow: var(--shadow);
+    }
+
+    .status-item {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+
+    .status-key {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-subtle);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .status-val {
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 16px;
+    }
+
+    .toolbar input,
+    .toolbar select {
+      height: 36px;
+      padding: 0 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 13px;
+      outline: none;
+      transition: border-color 0.15s ease;
+    }
+
+    .toolbar input {
+      flex: 1 1 260px;
+      min-width: 200px;
+    }
+
+    .toolbar select {
+      flex: 0 1 165px;
+    }
+
+    .toolbar input:focus,
+    .toolbar select:focus {
+      border-color: var(--accent);
+    }
+
+    .runs-list {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      overflow-anchor: auto;
+    }
+
+    .empty-state {
+      background: var(--surface);
+      border: 1px dashed var(--border-strong);
+      border-radius: var(--radius);
+      padding: 36px 20px;
+      text-align: center;
+      color: var(--text-muted);
+      font-size: 13px;
+    }
+
+    details.run-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      overflow: hidden;
+    }
+
+    details.run-card[open] {
+      border-color: var(--border-strong);
+    }
+
+    summary.run-summary {
+      list-style: none;
+      cursor: pointer;
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      user-select: none;
+    }
+
+    summary.run-summary::-webkit-details-marker {
+      display: none;
+    }
+
+    summary.run-summary:hover {
+      background: var(--surface-alt);
+    }
+
+    .run-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .run-identity {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .caret {
+      display: inline-block;
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--text-subtle);
+      transition: transform 0.15s ease;
+    }
+
+    details.run-card[open] .caret {
+      transform: rotate(90deg);
+    }
+
+    .run-id {
+      font-family: var(--mono);
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--text);
+    }
+
+    .seed-id {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .run-metrics {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .run-bottom {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid transparent;
+      white-space: nowrap;
+    }
+
+    .badge-ok {
+      color: var(--ok);
+      background: var(--ok-soft);
+    }
+
+    .badge-warn {
+      color: var(--warn);
+      background: var(--warn-soft);
+    }
+
+    .badge-err {
+      color: var(--err);
+      background: var(--err-soft);
+    }
+
+    .badge-run {
+      color: var(--run);
+      background: var(--run-soft);
+    }
+
+    .badge-idle {
+      color: var(--idle);
+      background: var(--idle-soft);
+    }
+
+    .badge-neutral {
+      color: var(--text-muted);
+      background: var(--surface-elevated);
+      border-color: var(--border);
+    }
+
+    .badge-diff {
+      color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .stage-chain {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .stage-sep {
+      color: var(--text-subtle);
+      font-size: 11px;
+      margin: 0 1px;
+    }
+
+    .stage-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      color: var(--text-muted);
+    }
+
+    .stage-pill[data-state="passed"] {
+      color: var(--ok);
+      background: var(--ok-soft);
+      border-color: transparent;
+    }
+
+    .stage-pill[data-state="failed"] {
+      color: var(--err);
+      background: var(--err-soft);
+      border-color: transparent;
+    }
+
+    .stage-pill[data-state="running"] {
+      color: var(--run);
+      background: var(--run-soft);
+      border-color: transparent;
+    }
+
+    .run-body {
+      border-top: 1px solid var(--border);
+      padding: 14px 16px 16px;
+      background: var(--surface-alt);
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .meta-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .section-title {
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+      margin: 0 0 8px;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--surface);
+    }
+
+    table.exec-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+
+    table.exec-table th,
+    table.exec-table td {
+      text-align: left;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+      white-space: nowrap;
+    }
+
+    table.exec-table th {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--text-subtle);
+      background: var(--surface-alt);
+    }
+
+    table.exec-table tr:last-child td {
+      border-bottom: none;
+    }
+
+    .mono {
+      font-family: var(--mono);
+    }
+
+    .btn-trace {
+      display: inline-block;
+      padding: 4px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--accent);
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-family: var(--sans);
+      font-size: 12px;
+      font-weight: 600;
+      text-decoration: none;
+      cursor: pointer;
+    }
+
+    .btn-trace:hover {
+      background: var(--accent);
+      color: #ffffff;
+    }
+
+    .trace-drawer {
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      background: var(--surface);
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .trace-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .trace-title {
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--text);
+    }
+
+    .btn-close {
+      padding: 3px 9px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      color: var(--text-muted);
+      font-size: 12px;
+      cursor: pointer;
+    }
+
+    .trace-steps {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-height: 440px;
+      overflow-y: auto;
+    }
+
+    .trace-step {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      background: var(--surface-alt);
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .trace-step-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    .trace-step-role {
+      font-weight: 700;
+      color: var(--accent);
+    }
+
+    .trace-step-tool {
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: var(--surface-elevated);
+      color: var(--text);
+    }
+
+    .trace-step-body {
+      margin: 0;
+      font-family: var(--mono);
+      font-size: 12px;
+      line-height: 1.45;
+      color: var(--text);
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .events-list {
+      margin: 0;
+      padding: 10px 12px 10px 28px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--surface);
+      max-height: 240px;
+      overflow-y: auto;
+      font-family: var(--mono);
+      font-size: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .event-item {
+      color: var(--text);
+      word-break: break-word;
+    }
+
+    .event-meta {
+      color: var(--text-muted);
+    }
+
+    @media (max-width: 900px) {
+      .stats-grid,
+      .status-bar {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    @media (max-width: 560px) {
+      .page {
+        padding: 16px 12px 36px;
+      }
+
+      .stats-grid,
+      .status-bar {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+  <script defer src="/tg2e.js?v=2"></script>
+</head>
+<body>
+  <div class="page">
+    <header class="header">
+      <div>
+        <p class="eyebrow">TYPEDGRAPH2ENV / OBSERVATORY</p>
+        <h1 class="title">双部锁钥合成管线 · 运行总览</h1>
+      </div>
+      <div id="live" class="live-pill" data-state="idle">连接中…</div>
+    </header>
+
+    <section class="stats-grid" aria-label="Pipeline Summary Counts">
+      <article class="stat-card tone-run">
+        <span class="stat-label">运行中</span>
+        <span id="running" class="stat-value">0</span>
+      </article>
+      <article class="stat-card tone-watch">
+        <span class="stat-label">Watchdog 告警</span>
+        <span id="watch" class="stat-value">0</span>
+      </article>
+      <article class="stat-card tone-pass">
+        <span class="stat-label">已发布</span>
+        <span id="passed" class="stat-value">0</span>
+      </article>
+      <article class="stat-card tone-fail">
+        <span class="stat-label">未通过 / 异常</span>
+        <span id="failed" class="stat-value">0</span>
+      </article>
+    </section>
+
+    <section class="status-bar" aria-label="Runtime Status">
+      <div class="status-item">
+        <span class="status-key">Yield</span>
+        <span id="yield" class="status-val">—</span>
+      </div>
+      <div class="status-item">
+        <span class="status-key">Token / Cost</span>
+        <span id="cost" class="status-val">—</span>
+      </div>
+      <div class="status-item">
+        <span class="status-key">Control Sandbox</span>
+        <span id="control-status" class="status-val">—</span>
+      </div>
+      <div class="status-item">
+        <span class="status-key">Trace Sync</span>
+        <span id="sync-status" class="status-val">—</span>
+      </div>
+    </section>
+
+    <section class="toolbar" aria-label="Filters">
+      <input id="search" type="search" placeholder="搜索 run_id / seed_id / phase / release_digest…" autocomplete="off">
+      <select id="filter" aria-label="状态筛选">
+        <option value="">全部状态</option>
+        <option value="running">运行中</option>
+        <option value="watch">Watchdog 告警</option>
+        <option value="passed">已发布</option>
+        <option value="failed">未通过 / 异常</option>
+      </select>
+      <select id="pillar-filter" aria-label="Pillar 筛选">
+        <option value="">全部 Pillar</option>
+        <option value="se">se</option>
+        <option value="paper">paper</option>
+      </select>
+      <select id="ablation-filter" aria-label="消融模式筛选">
+        <option value="">全部消融模式</option>
+        <option value="full">full</option>
+        <option value="no-graph">no-graph</option>
+        <option value="no-4d-diff">no-4d-diff</option>
+        <option value="no-hackcheck">no-hackcheck</option>
+      </select>
+    </section>
+
+    <main id="runs" class="runs-list" aria-live="polite"></main>
+  </div>
+</body>
+</html>
