@@ -2,6 +2,8 @@
 
 > (Work in Progress) A general data synthesis pipeline that turns approved research papers into RL Harbor task packages.
 
+[blog link](https://zhuanlan.zhihu.com/p/2121998340485390635)
+
 The pipeline converts approved scientific papers (full text, tables, datasets, and optional author code) into verified, difficulty-calibrated Harbor task packages across nine capabilities (`x5-1`–`x5-9`). Every package must pass deterministic clean-room regression, an isolated reward-hack audit, and multi-trial blind difficulty calibration before delivery.
 
 - [Runner setup, templates, and operations](pipeline_runner/README.md)
